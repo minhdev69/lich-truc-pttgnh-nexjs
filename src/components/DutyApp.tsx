@@ -22,9 +22,11 @@ import {
   LayoutGrid,
   FileDown,
   RotateCw,
+  Trash2,
 } from "lucide-react";
 import {
   addDaysToDateString,
+  formatDateDDMMYYYY,
   getMondayOfWeek,
   getVietnamDateString,
   type ComputedSlot,
@@ -408,9 +410,46 @@ export function DutyApp({
         notify(data.error || "Không thể xóa ca trực.", "error");
         return;
       }
+      setWeekReloadKey((k) => k + 1);
       await fetchSchedule(selectedDate, true);
       notify(
         `Đã xóa toàn bộ phân công ${shiftType === "day" ? "Ca Sáng" : "Ca Đêm"}.`,
+        "success"
+      );
+    } catch {
+      notify("Lỗi kết nối máy chủ.", "error");
+    }
+  };
+
+  const handleClearWeek = async (weekStartDate: string) => {
+    const weekEndDate = addDaysToDateString(weekStartDate, 6);
+    const ok = window.confirm(
+      `Xóa toàn bộ lịch trực tuần ${formatDateDDMMYYYY(
+        weekStartDate
+      )} – ${formatDateDDMMYYYY(weekEndDate)} (7 ngày, cả Ca Sáng & Ca Đêm)?`
+    );
+    if (!ok) return;
+
+    try {
+      const res = await fetch("/api/schedules/actions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "clear_week",
+          startDate: weekStartDate,
+          days: 7,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(data.error || "Không thể xóa lịch tuần.", "error");
+        return;
+      }
+      setWeekReloadKey((k) => k + 1);
+      await fetchSchedule(selectedDate, true);
+      notify(
+        data.message ||
+          `Đã xóa lịch tuần ${formatDateDDMMYYYY(weekStartDate)} – ${formatDateDDMMYYYY(weekEndDate)}.`,
         "success"
       );
     } catch {
@@ -821,14 +860,25 @@ export function DutyApp({
                 </a>
 
                 {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setShowRotateModal(true)}
-                    className="inline-flex items-center gap-1.5 rounded-2xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-blue-700 active:scale-[0.98]"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                    Tự xoay vòng tuần
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowRotateModal(true)}
+                      className="inline-flex items-center gap-1.5 rounded-2xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-blue-700 active:scale-[0.98]"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      Tự xoay vòng tuần
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleClearWeek(selectedWeekMonday)}
+                      className="inline-flex items-center gap-1.5 rounded-2xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100 active:scale-[0.98]"
+                      title="Xóa toàn bộ lịch 7 ngày của tuần đang xem"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Xóa lịch tuần
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -891,6 +941,7 @@ export function DutyApp({
                   setViewMode("table");
                 }}
                 onOpenRotateModal={() => setShowRotateModal(true)}
+                onClearWeek={handleClearWeek}
               />
             ) : loading && !schedule ? (
               <div className="h-[460px] animate-pulse rounded-3xl border border-slate-200 bg-white" />
@@ -1066,6 +1117,7 @@ export function DutyApp({
               setActiveTab("schedule");
             }}
             onOpenRotateModal={() => setShowRotateModal(true)}
+            onClearWeek={handleClearWeek}
           />
         )}
 

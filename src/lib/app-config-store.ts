@@ -66,9 +66,62 @@ export interface StaffViewItem {
   _id: string;
   name: string;
   phone: string;
-  role: string;
+  role: "Trực ca" | "Vắng mặt";
+  isAbsent: boolean;
   color: string;
   avatar: string;
+}
+
+export type StaffDutyStatus = "Trực ca" | "Vắng mặt";
+
+export function normalizeStaffDutyStatus(value: unknown): StaffDutyStatus {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (
+      normalized === "vắng mặt" ||
+      normalized === "vang mat" ||
+      normalized === "absent" ||
+      normalized === "nghỉ" ||
+      normalized === "nghi"
+    ) {
+      return "Vắng mặt";
+    }
+  }
+  return "Trực ca";
+}
+
+export function isStaffAbsentInDoc(
+  doc: ScheduleDataDoc,
+  personName: string
+): boolean {
+  const inAbsentArray = (doc.absent ?? []).includes(personName);
+  const roleIsAbsent =
+    normalizeStaffDutyStatus(doc.staffMeta?.[personName]?.role) === "Vắng mặt";
+  return inAbsentArray || roleIsAbsent;
+}
+
+export function setStaffAbsentInDoc(
+  doc: ScheduleDataDoc,
+  personName: string,
+  isAbsent: boolean
+): void {
+  const nextAbsent = new Set(doc.absent ?? []);
+  if (isAbsent) {
+    nextAbsent.add(personName);
+  } else {
+    nextAbsent.delete(personName);
+  }
+  doc.absent = Array.from(nextAbsent);
+
+  if (doc.savedSchedule) {
+    const savedAbsent = new Set(doc.savedSchedule.absent ?? []);
+    if (isAbsent) {
+      savedAbsent.add(personName);
+    } else {
+      savedAbsent.delete(personName);
+    }
+    doc.savedSchedule.absent = Array.from(savedAbsent);
+  }
 }
 
 export function sanitizeAvatarInput(value: unknown): string {
@@ -405,11 +458,13 @@ export function getStaffViewList(doc: ScheduleDataDoc): StaffViewItem[] {
 
   return uniqueNames.map((name) => {
     const meta = staffMeta[name] || {};
+    const isAbsent = isStaffAbsentInDoc(doc, name);
     return {
       _id: encodeStaffId(name),
       name,
       phone: meta.phone || "",
-      role: meta.role || "Trực ca",
+      role: isAbsent ? "Vắng mặt" : "Trực ca",
+      isAbsent,
       color: meta.color || deterministicColor(name),
       avatar: meta.avatar || "",
     };

@@ -4,8 +4,10 @@ import {
   encodeStaffId,
   getScheduleDataDoc,
   getStaffViewList,
+  normalizeStaffDutyStatus,
   sanitizeAvatarInput,
   saveScheduleDataDoc,
+  setStaffAbsentInDoc,
 } from "@/lib/app-config-store";
 
 export const dynamic = "force-dynamic";
@@ -33,7 +35,8 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const name = String(body.name || "").trim();
     const phone = String(body.phone || "").trim();
-    const role = String(body.role || "Trực ca").trim();
+    const role = normalizeStaffDutyStatus(body.role);
+    const isAbsent = role === "Vắng mặt";
     const color =
       typeof body.color === "string" && body.color.startsWith("#")
         ? body.color
@@ -72,6 +75,7 @@ export async function POST(request: Request) {
 
     doc.staffMeta = doc.staffMeta ?? {};
     doc.staffMeta[name] = { phone, role, color, avatar };
+    setStaffAbsentInDoc(doc, name, isAbsent);
 
     await saveScheduleDataDoc(doc, auth.admin.username);
 
@@ -83,6 +87,7 @@ export async function POST(request: Request) {
           name,
           phone,
           role,
+          isAbsent,
           color,
           avatar,
         },

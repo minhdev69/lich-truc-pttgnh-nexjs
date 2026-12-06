@@ -75,15 +75,20 @@ export function StaffPanel({
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
-  const [role, setRole] = useState("Trực ca");
+  const [role, setRole] = useState<"Trực ca" | "Vắng mặt">("Trực ca");
   const [avatar, setAvatar] = useState("");
   const [saving, setSaving] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editPhone, setEditPhone] = useState("");
-  const [editRole, setEditRole] = useState("");
+  const [editRole, setEditRole] = useState<"Trực ca" | "Vắng mặt">("Trực ca");
   const [editAvatar, setEditAvatar] = useState("");
+
+  const absentCount = staffList.filter(
+    (s) => s.isAbsent || s.role === "Vắng mặt"
+  ).length;
+  const activeCount = staffList.length - absentCount;
 
   const filtered = staffList.filter((s) => {
     const q = query.trim().toLowerCase();
@@ -144,7 +149,9 @@ export function StaffPanel({
     setEditingId(member._id);
     setEditName(member.name);
     setEditPhone(member.phone);
-    setEditRole(member.role);
+    setEditRole(
+      member.isAbsent || member.role === "Vắng mặt" ? "Vắng mặt" : "Trực ca"
+    );
     setEditAvatar(member.avatar || "");
   };
 
@@ -202,11 +209,19 @@ export function StaffPanel({
           </div>
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              Danh bạ nhân sự trực ({staffList.length})
+              Danh bạ nhân sự ({staffList.length})
+              <span className="ml-2 text-xs font-semibold text-emerald-700">
+                • {activeCount} Trực ca
+              </span>
+              {absentCount > 0 && (
+                <span className="ml-1.5 text-xs font-semibold text-amber-700">
+                  • {absentCount} Vắng mặt
+                </span>
+              )}
             </h2>
             <p className="text-xs text-slate-500">
               {isAdmin
-                ? "Quản lý ảnh đại diện & SĐT để gọi nhanh qua điện thoại / Zalo từ lịch trực"
+                ? "Đánh dấu 'Trực ca' hoặc 'Vắng mặt' để tự động áp dụng khi xoay vòng lịch tuần"
                 : "Bấm vào nhân sự để xem thông tin, gọi điện thoại hoặc Zalo"}
             </p>
           </div>
@@ -308,13 +323,16 @@ export function StaffPanel({
               placeholder="Số điện thoại (dùng cho SĐT & Zalo)"
               className="rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-blue-500"
             />
-            <input
-              type="text"
+            <select
               value={role}
-              onChange={(e) => setRole(e.target.value)}
-              placeholder="Vai trò (Trực ca, Tổ trưởng...)"
-              className="rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-blue-500"
-            />
+              onChange={(e) =>
+                setRole(e.target.value as "Trực ca" | "Vắng mặt")
+              }
+              className="rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 outline-none focus:border-blue-500"
+            >
+              <option value="Trực ca">Trực ca</option>
+              <option value="Vắng mặt">Vắng mặt</option>
+            </select>
           </div>
           <div className="mt-3 flex justify-end gap-2">
             <button
@@ -420,13 +438,16 @@ export function StaffPanel({
                       placeholder="Số điện thoại (SĐT & Zalo)"
                       className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
                     />
-                    <input
-                      type="text"
+                    <select
                       value={editRole}
-                      onChange={(e) => setEditRole(e.target.value)}
-                      placeholder="Vai trò"
-                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
-                    />
+                      onChange={(e) =>
+                        setEditRole(e.target.value as "Trực ca" | "Vắng mặt")
+                      }
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-900 outline-none focus:border-blue-500"
+                    >
+                      <option value="Trực ca">Trực ca</option>
+                      <option value="Vắng mặt">Vắng mặt</option>
+                    </select>
                     <div className="flex justify-end gap-1.5 pt-1">
                       <button
                         type="button"
@@ -479,12 +500,22 @@ export function StaffPanel({
                           </div>
                         )}
                         <div className="min-w-0">
-                          <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-blue-700">
-                            {member.name}
-                          </h3>
-                          <p className="text-xs text-slate-500">
-                            {member.role || "Trực ca"}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-blue-700">
+                              {member.name}
+                            </h3>
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                member.isAbsent || member.role === "Vắng mặt"
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {member.isAbsent || member.role === "Vắng mặt"
+                                ? "Vắng mặt"
+                                : "Trực ca"}
+                            </span>
+                          </div>
                           <p className="mt-0.5 tabular-nums text-xs font-medium text-slate-600">
                             {member.phone || "Chưa có SĐT"}
                           </p>

@@ -15,7 +15,8 @@ export interface StaffMember {
   _id: string;
   name: string;
   phone: string;
-  role: string;
+  role: "Trực ca" | "Vắng mặt" | string;
+  isAbsent?: boolean;
   color: string;
   avatar?: string;
 }

@@ -61,8 +61,12 @@ async function handleRotateRequest(
     const days = rawOptions.days ? Number(rawOptions.days) : 7;
     const overwrite = parseBooleanFlag(rawOptions.overwrite, true);
     const dryRun = parseBooleanFlag(rawOptions.dryRun, false);
-    const excludeAbsent = parseBooleanFlag(rawOptions.excludeAbsent, false);
-    const fallbackToStaff = parseBooleanFlag(rawOptions.fallbackToStaff, false);
+    const excludeAbsent = parseBooleanFlag(rawOptions.excludeAbsent, true);
+    const includeAllActiveStaff = parseBooleanFlag(
+      rawOptions.includeAllActiveStaff,
+      true
+    );
+    const fallbackToStaff = parseBooleanFlag(rawOptions.fallbackToStaff, true);
     const format =
       typeof rawOptions.format === "string" &&
       rawOptions.format.trim().toLowerCase() === "docx"
@@ -80,6 +84,7 @@ async function handleRotateRequest(
       overwrite,
       dryRun,
       excludeAbsent,
+      includeAllActiveStaff,
       fallbackToStaff,
       baseOrder,
     };
@@ -170,6 +175,8 @@ export async function GET(request: Request) {
     overwrite: searchParams.get("overwrite") ?? undefined,
     dryRun: searchParams.get("dryRun") ?? undefined,
     excludeAbsent: searchParams.get("excludeAbsent") ?? undefined,
+    includeAllActiveStaff:
+      searchParams.get("includeAllActiveStaff") ?? undefined,
     fallbackToStaff: searchParams.get("fallbackToStaff") ?? undefined,
     format: searchParams.get("format") ?? undefined,
   };

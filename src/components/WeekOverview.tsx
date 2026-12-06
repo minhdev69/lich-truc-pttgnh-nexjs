@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Table2,
   LayoutGrid,
+  Trash2,
 } from "lucide-react";
 import {
   addDaysToDateString,
@@ -29,6 +30,7 @@ interface WeekOverviewProps {
   reloadKey?: number;
   onSelectDate: (date: string) => void;
   onOpenRotateModal?: () => void;
+  onClearWeek?: (weekStartDate: string) => Promise<void> | void;
 }
 
 function formatVietnameseDayLabel(dateStr: string): {
@@ -69,6 +71,7 @@ export function WeekOverview({
   reloadKey = 0,
   onSelectDate,
   onOpenRotateModal,
+  onClearWeek,
 }: WeekOverviewProps) {
   const [startDate, setStartDate] = useState(
     getMondayOfWeek(savedStartDate || selectedDate)
@@ -161,6 +164,16 @@ export function WeekOverview({
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Xoay vòng
+            </button>
+          )}
+          {isAdmin && onClearWeek && (
+            <button
+              type="button"
+              onClick={() => onClearWeek(startDate)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Xóa tuần
             </button>
           )}
           <button

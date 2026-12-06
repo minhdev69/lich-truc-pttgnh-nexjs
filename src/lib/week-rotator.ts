@@ -3,6 +3,7 @@ import {
   buildComputedShiftFromDoc,
   ensureMaterializedDayEntry,
   extractSlotsForDate,
+  isStaffAbsentInDoc,
   syncLegacyAssignmentsArray,
   type ScheduleDataDoc,
   type SlotItemStored,
@@ -31,11 +32,13 @@ export interface RotateWeekOptions {
   overwrite?: boolean;
   /** Nếu true: chỉ xem trước kết quả xoay vòng, không ghi vào DB */
   dryRun?: boolean;
-  /** Nếu true: bỏ qua các nhân sự nằm trong danh sách absent */
+  /** Nếu true (mặc định): bỏ qua nhân sự đang đánh dấu Vắng mặt */
   excludeAbsent?: boolean;
-  /** Nếu Chủ nhật tuần trước chưa có lịch, cho phép lấy danh sách staff hiện tại làm gốc */
+  /** Nếu true (mặc định): luôn gộp các nhân sự Trực ca chưa trực ở Chủ nhật vào đúng vị trí cũ trong vòng xoay */
+  includeAllActiveStaff?: boolean;
+  /** Nếu Chủ nhật tuần trước chưa có lịch, tự lấy danh sách nhân sự đang Trực ca làm gốc (mặc định true) */
   fallbackToStaff?: boolean;
-  /** Tùy chọn truyền trực tiếp danh sách gốc (nếu bot muốn tự truyền thứ tự Chủ nhật) */
+  /** Danh sách thứ tự gốc đã được Admin sắp xếp trước khi xoay vòng (nếu truyền sẽ giữ nguyên đúng thứ tự này) */
   baseOrder?: string[];
 }
 
@@ -57,6 +60,9 @@ export interface RotateWeekResult {
   sourceType: "sunday_schedule" | "base_order" | "staff_fallback";
   sourceDayOrder: string[];
   sourceNightOrder: string[];
+  excludedAbsentNames: string[];
+  /** Các nhân sự vắng ở Chủ nhật trước (hoặc mới thêm) được đưa lại vào vòng xoay */
+  addedActiveNames: string[];
   updatedDates: string[];
   skippedDates: string[];
   items: RotatedDayResult[];
@@ -67,35 +73,117 @@ export interface RotateWeekResult {
  * Xoay vòng sang phải 1 vị trí:
  * Người cuối danh sách (ca cuối ngày hôm trước) chuyển lên vị trí #1 (ca đầu 06h00 hôm sau),
  * các người còn lại tịnh tiến xuống 1 ca.
- * Khớp chính xác quy luật mẫu lịch tuần tra 23/11 -> 29/11.
  */
 export function rotateRightByOne<T>(items: T[]): T[] {
   if (items.length <= 1) return [...items];
   return [items[items.length - 1], ...items.slice(0, items.length - 1)];
 }
 
+function buildSlotFromName(
+  name: string,
+  doc: ScheduleDataDoc
+): SlotItemStored {
+  const meta = doc.staffMeta?.[name];
+  return {
+    id: crypto.randomUUID(),
+    personName: name,
+    phone: meta?.phone || "",
+    role: meta?.role || "Trực ca",
+    note: "",
+    avatar: meta?.avatar || "",
+  };
+}
+
 function buildSlotsFromNames(
   names: string[],
   doc: ScheduleDataDoc
 ): SlotItemStored[] {
-  const staffMeta = doc.staffMeta ?? {};
-  return names.map((name) => ({
-    id: crypto.randomUUID(),
-    personName: name,
-    phone: staffMeta[name]?.phone || "",
-    role: staffMeta[name]?.role || "Trực ca",
-    note: "",
-  }));
+  return names.map((name) => buildSlotFromName(name, doc));
 }
 
-function cloneSlotsWithFreshIds(slots: SlotItemStored[]): SlotItemStored[] {
-  return slots.map((s) => ({
-    id: crypto.randomUUID(),
-    personName: s.personName,
-    phone: s.phone || "",
-    role: s.role || "Trực ca",
-    note: "",
-  }));
+function cloneSlotsWithFreshIds(
+  slots: SlotItemStored[],
+  doc: ScheduleDataDoc
+): SlotItemStored[] {
+  return slots.map((s) => {
+    const meta = doc.staffMeta?.[s.personName];
+    return {
+      id: crypto.randomUUID(),
+      personName: s.personName,
+      phone: s.phone || meta?.phone || "",
+      role: meta?.role || s.role || "Trực ca",
+      note: "",
+      avatar: s.avatar || meta?.avatar || "",
+    };
+  });
+}
+
+function deduplicateSlotsByName(slots: SlotItemStored[]): SlotItemStored[] {
+  const seen = new Set<string>();
+  const out: SlotItemStored[] = [];
+  for (const s of slots) {
+    if (!seen.has(s.personName)) {
+      seen.add(s.personName);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/**
+ * Tìm danh sách thứ tự gần nhất trước `sundayDate` mà `personName` có mặt
+ * (ưu tiên lịch sử trực gần nhất; nếu chưa có sẽ dùng thứ tự chuẩn trong `doc.staff`).
+ */
+function findLastScheduledOrderForPerson(
+  doc: ScheduleDataDoc,
+  personName: string,
+  beforeDate: string
+): string[] | null {
+  const days = [...(doc.savedSchedule?.days ?? [])]
+    .filter((d) => d.date && d.date < beforeDate)
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  for (const d of days) {
+    const names =
+      Array.isArray(d.daySlots) && d.daySlots.length > 0
+        ? d.daySlots.map((s) => s.personName)
+        : Array.isArray(d.assignments)
+          ? d.assignments
+          : [];
+    if (names.includes(personName)) {
+      return names;
+    }
+  }
+  return null;
+}
+
+/**
+ * Tìm vị trí chèn tự nhiên (ngay sau người đứng liền trước theo vòng tròn lịch sử / danh bạ)
+ * để người vắng ở cuối tuần trước trở lại ĐÚNG vị trí trong vòng xoay, KHÔNG chèn bừa vào cuối/đầu ca.
+ */
+function findNaturalInsertIndex(
+  currentList: SlotItemStored[],
+  personName: string,
+  referenceCycle: string[]
+): number {
+  if (currentList.length === 0) return 0;
+  const refIdx = referenceCycle.indexOf(personName);
+  if (refIdx === -1) return currentList.length;
+
+  const currentIndexByName = new Map<string, number>();
+  currentList.forEach((s, idx) => currentIndexByName.set(s.personName, idx));
+
+  // Duyệt ngược vòng tròn để tìm người đứng ngay trước `personName` đang có mặt trong `currentList`
+  const refLen = referenceCycle.length;
+  for (let step = 1; step < refLen; step++) {
+    const predName = referenceCycle[(refIdx - step + refLen) % refLen];
+    const predIdx = currentIndexByName.get(predName);
+    if (predIdx !== undefined) {
+      return predIdx + 1;
+    }
+  }
+
+  return currentList.length;
 }
 
 function buildSummaryText(
@@ -135,13 +223,20 @@ function buildSummaryText(
 }
 
 /**
- * Tạo lịch trực 7 ngày (hoặc N ngày) tự động xoay vòng dựa vào lịch Chủ nhật tuần trước.
- * Lưu ý: hàm này mutate `workingDoc` (nếu `dryRun: true` sẽ tự clone để không thay đổi `doc` gốc).
+ * Tạo lịch trực 7 ngày (hoặc N ngày) tự động xoay vòng dựa vào lịch Chủ nhật tuần trước:
+ * - Nếu truyền `baseOrder`: giữ CHÍNH XÁC thứ tự đã được sắp xếp trước khi xoay vòng (không tự ý chèn thêm).
+ * - Nếu không truyền `baseOrder`:
+ *   + Lấy lịch Chủ nhật tuần trước làm gốc, loại bỏ nhân sự "Vắng mặt".
+ *   + Với nhân sự "Trực ca" bị vắng ở cuối tuần trước: khôi phục đúng vị trí tương đối theo vòng xoay
+ *     lịch sử trực gần nhất (hoặc thứ tự danh bạ `doc.staff`), không tự ý chèn vào ca bất kỳ.
+ *   + Nếu Chủ nhật chưa có lịch, dùng toàn bộ nhân sự đang "Trực ca" theo đúng thứ tự danh bạ.
  */
 export function rotateWeekFromSunday(
   doc: ScheduleDataDoc,
   options: RotateWeekOptions = {}
-): { ok: true; result: RotateWeekResult; mutatedDoc: ScheduleDataDoc } | { ok: false; error: string; status: number } {
+):
+  | { ok: true; result: RotateWeekResult; mutatedDoc: ScheduleDataDoc }
+  | { ok: false; error: string; status: number } {
   const todayVN = getVietnamDateString();
   const targetStartDate =
     options.startDate ||
@@ -155,49 +250,91 @@ export function rotateWeekFromSunday(
     options.sundayDate || addDaysToDateString(targetStartDate, -1);
   const overwrite = options.overwrite !== false;
   const dryRun = Boolean(options.dryRun);
-  const excludeAbsent = Boolean(options.excludeAbsent);
-  const fallbackToStaff = Boolean(options.fallbackToStaff);
+  const excludeAbsent = options.excludeAbsent !== false;
+  const includeAllActiveStaff = options.includeAllActiveStaff !== false;
+  const fallbackToStaff = options.fallbackToStaff !== false;
 
-  const absentSet = new Set(doc.absent ?? []);
+  const allUniqueStaff = Array.from(
+    new Set(
+      (doc.staff ?? [])
+        .map((s) => String(s).trim())
+        .filter((s) => s.length > 0)
+    )
+  );
+  const activeStaffNames = allUniqueStaff.filter(
+    (name) => !excludeAbsent || !isStaffAbsentInDoc(doc, name)
+  );
+  const excludedAbsentNames = excludeAbsent
+    ? allUniqueStaff.filter((name) => isStaffAbsentInDoc(doc, name))
+    : [];
+
   const filterAbsent = (list: SlotItemStored[]) =>
     excludeAbsent
-      ? list.filter((s) => !absentSet.has(s.personName))
+      ? list.filter((s) => !isStaffAbsentInDoc(doc, s.personName))
       : [...list];
+
+  const addedActiveSet = new Set<string>();
+  const mergeActiveStaffInCanonicalOrder = (
+    baseList: SlotItemStored[]
+  ): SlotItemStored[] => {
+    const deduped = deduplicateSlotsByName(baseList);
+    if (!includeAllActiveStaff) return deduped;
+
+    const existingNames = new Set(deduped.map((s) => s.personName));
+    const merged = [...deduped];
+
+    for (const activeName of activeStaffNames) {
+      if (existingNames.has(activeName)) continue;
+      // Ưu tiên vị trí từ ngày trực gần nhất của người đó trước Chủ nhật; fallback thứ tự danh bạ doc.staff
+      const refCycle =
+        findLastScheduledOrderForPerson(doc, activeName, sundayDate) ||
+        allUniqueStaff;
+      const insertAt = findNaturalInsertIndex(merged, activeName, refCycle);
+      merged.splice(insertAt, 0, buildSlotFromName(activeName, doc));
+      existingNames.add(activeName);
+      addedActiveSet.add(activeName);
+    }
+    return merged;
+  };
 
   let sourceType: RotateWeekResult["sourceType"] = "sunday_schedule";
   let baseDaySlots: SlotItemStored[] = [];
   let baseNightSlots: SlotItemStored[] = [];
 
+  // Khi Admin đã sắp xếp rõ thứ tự trước khi xoay vòng (`baseOrder`), giữ đúng 100% thứ tự đó!
   if (Array.isArray(options.baseOrder) && options.baseOrder.length > 0) {
-    const cleaned = options.baseOrder
-      .map((s) => String(s).trim())
-      .filter((s) => s.length > 0);
+    const cleaned = Array.from(
+      new Set(
+        options.baseOrder
+          .map((s) => String(s).trim())
+          .filter((s) => s.length > 0)
+      )
+    );
     if (cleaned.length > 0) {
       sourceType = "base_order";
-      baseDaySlots = filterAbsent(buildSlotsFromNames(cleaned, doc));
-      baseNightSlots = filterAbsent(buildSlotsFromNames(cleaned, doc));
+      const slots = buildSlotsFromNames(cleaned, doc);
+      baseDaySlots = slots;
+      baseNightSlots = slots;
     }
   }
 
   if (baseDaySlots.length === 0 && baseNightSlots.length === 0) {
-    const sunDay = filterAbsent(extractSlotsForDate(doc, sundayDate, "day"));
-    const sunNight = filterAbsent(
-      extractSlotsForDate(doc, sundayDate, "night")
-    );
+    const sunDayRaw = extractSlotsForDate(doc, sundayDate, "day");
+    const sunNightRaw = extractSlotsForDate(doc, sundayDate, "night");
 
-    if (sunDay.length > 0 || sunNight.length > 0) {
+    if (sunDayRaw.length > 0 || sunNightRaw.length > 0) {
       sourceType = "sunday_schedule";
-      baseDaySlots = sunDay.length > 0 ? sunDay : sunNight;
-      baseNightSlots = sunNight.length > 0 ? sunNight : sunDay;
-    } else if (fallbackToStaff) {
-      const staffNames = (doc.staff ?? [])
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !absentSet.has(s));
-      if (staffNames.length > 0) {
-        sourceType = "staff_fallback";
-        baseDaySlots = buildSlotsFromNames(staffNames, doc);
-        baseNightSlots = buildSlotsFromNames(staffNames, doc);
-      }
+      const filteredDay = filterAbsent(sunDayRaw);
+      const filteredNight = filterAbsent(sunNightRaw);
+      const primaryDay = filteredDay.length > 0 ? filteredDay : filteredNight;
+      const primaryNight =
+        filteredNight.length > 0 ? filteredNight : filteredDay;
+      baseDaySlots = mergeActiveStaffInCanonicalOrder(primaryDay);
+      baseNightSlots = mergeActiveStaffInCanonicalOrder(primaryNight);
+    } else if (fallbackToStaff && activeStaffNames.length > 0) {
+      sourceType = "staff_fallback";
+      baseDaySlots = buildSlotsFromNames(activeStaffNames, doc);
+      baseNightSlots = buildSlotsFromNames(activeStaffNames, doc);
     }
   }
 
@@ -205,13 +342,12 @@ export function rotateWeekFromSunday(
     return {
       ok: false,
       status: 400,
-      error: `Không tìm thấy lịch trực ngày Chủ nhật ${formatDateDDMMYYYY(
+      error: `Không có nhân sự đang ở trạng thái "Trực ca" (hoặc lịch Chủ nhật ${formatDateDDMMYYYY(
         sundayDate
-      )} (${sundayDate}) để làm gốc xoay vòng. Vui lòng kiểm tra lại lịch ngày ${sundayDate} hoặc bật fallbackToStaff.`,
+      )} đang trống) để xoay vòng.`,
     };
   }
 
-  // Clone sâu doc nếu là dryRun để không làm thay đổi object gốc
   const workingDoc: ScheduleDataDoc = dryRun
     ? (JSON.parse(JSON.stringify(doc)) as ScheduleDataDoc)
     : doc;
@@ -224,8 +360,6 @@ export function rotateWeekFromSunday(
 
   for (let i = 0; i < numDays; i++) {
     const date = addDaysToDateString(targetStartDate, i);
-    // Mỗi ngày xoay vòng tiến 1 vị trí (kể cả khi ngày đó bị skip vì overwrite=false,
-    // thứ tự xoay vẫn đúng theo ngày lịch!)
     currentDay = rotateRightByOne(currentDay);
     currentNight = rotateRightByOne(currentNight);
 
@@ -239,8 +373,8 @@ export function rotateWeekFromSunday(
       skippedDates.push(date);
     } else {
       const entry = ensureMaterializedDayEntry(workingDoc, date);
-      entry.daySlots = cloneSlotsWithFreshIds(currentDay);
-      entry.nightSlots = cloneSlotsWithFreshIds(currentNight);
+      entry.daySlots = cloneSlotsWithFreshIds(currentDay, workingDoc);
+      entry.nightSlots = cloneSlotsWithFreshIds(currentNight, workingDoc);
       syncLegacyAssignmentsArray(entry);
       updatedDates.push(date);
     }
@@ -276,6 +410,8 @@ export function rotateWeekFromSunday(
       sourceType,
       sourceDayOrder: baseDaySlots.map((s) => s.personName),
       sourceNightOrder: baseNightSlots.map((s) => s.personName),
+      excludedAbsentNames,
+      addedActiveNames: Array.from(addedActiveSet),
       updatedDates,
       skippedDates,
       items,

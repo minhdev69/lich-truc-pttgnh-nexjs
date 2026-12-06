@@ -11,6 +11,7 @@ import {
   CalendarDays,
   UserCheck,
   X,
+  Trash2,
 } from "lucide-react";
 import {
   addDaysToDateString,
@@ -35,6 +36,7 @@ interface WeekTableViewProps {
   onChangeStartDate?: (newStartDate: string) => void;
   onSelectDate: (date: string) => void;
   onOpenRotateModal?: () => void;
+  onClearWeek?: (weekStartDate: string) => Promise<void> | void;
 }
 
 const SHORT_WEEKDAYS: Record<number, string> = {
@@ -76,6 +78,7 @@ export function WeekTableView({
   onChangeStartDate,
   onSelectDate,
   onOpenRotateModal,
+  onClearWeek,
 }: WeekTableViewProps) {
   const [shiftFilter, setShiftFilter] = useState<"both" | "day" | "night">(
     "both"
@@ -213,6 +216,16 @@ export function WeekTableView({
                 >
                   <RotateCw className="h-3.5 w-3.5" />
                   Xoay vòng
+                </button>
+              )}
+              {isAdmin && onClearWeek && (
+                <button
+                  type="button"
+                  onClick={() => onClearWeek(startDate)}
+                  className="inline-flex items-center gap-1 rounded-xl bg-red-500/25 px-2.5 py-1.5 text-xs font-bold text-red-100 ring-1 ring-red-400/40 transition hover:bg-red-500/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Xóa tuần
                 </button>
               )}
               {onChangeStartDate && (

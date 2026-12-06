@@ -4,8 +4,11 @@ import {
   decodeStaffId,
   encodeStaffId,
   getScheduleDataDoc,
+  isStaffAbsentInDoc,
+  normalizeStaffDutyStatus,
   sanitizeAvatarInput,
   saveScheduleDataDoc,
+  setStaffAbsentInDoc,
 } from "@/lib/app-config-store";
 
 interface RouteContext {
@@ -63,8 +66,11 @@ export async function PATCH(request: Request, context: RouteContext) {
       typeof body.phone === "string" ? body.phone.trim() : prevMeta.phone || "";
     const nextRole =
       typeof body.role === "string"
-        ? body.role.trim()
-        : prevMeta.role || "Trực ca";
+        ? normalizeStaffDutyStatus(body.role)
+        : isStaffAbsentInDoc(doc, oldName)
+          ? "Vắng mặt"
+          : "Trực ca";
+    const nextIsAbsent = nextRole === "Vắng mặt";
     const nextColor =
       typeof body.color === "string"
         ? body.color.trim()
@@ -72,6 +78,7 @@ export async function PATCH(request: Request, context: RouteContext) {
 
     if (newName !== oldName) {
       delete doc.staffMeta[oldName];
+      setStaffAbsentInDoc(doc, oldName, false);
     }
     doc.staffMeta[newName] = {
       phone: nextPhone,
@@ -79,6 +86,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       color: nextColor,
       avatar: nextAvatar,
     };
+    setStaffAbsentInDoc(doc, newName, nextIsAbsent);
 
     // Đồng bộ tên / SĐT / ảnh đại diện mới vào các lịch trực đã lưu
     for (const dayEntry of doc.savedSchedule?.days ?? []) {
@@ -109,6 +117,7 @@ export async function PATCH(request: Request, context: RouteContext) {
         name: newName,
         phone: nextPhone,
         role: nextRole,
+        isAbsent: nextIsAbsent,
         color: nextColor,
         avatar: nextAvatar,
       },
@@ -149,6 +158,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
     if (doc.staffMeta && doc.staffMeta[name]) {
       delete doc.staffMeta[name];
     }
+    setStaffAbsentInDoc(doc, name, false);
 
     await saveScheduleDataDoc(doc, auth.admin.username);
     return NextResponse.json({ success: true });

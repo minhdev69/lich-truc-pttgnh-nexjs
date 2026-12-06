@@ -32,7 +32,9 @@ export function AssignmentModal({
 }: AssignmentModalProps) {
   const [personName, setPersonName] = useState(editingSlot?.personName || "");
   const [phone, setPhone] = useState(editingSlot?.phone || "");
-  const [role, setRole] = useState(editingSlot?.role || "Trực ca");
+  const [role, setRole] = useState<"Trực ca" | "Vắng mặt">(
+    editingSlot?.role === "Vắng mặt" ? "Vắng mặt" : "Trực ca"
+  );
   const [note, setNote] = useState(editingSlot?.note || "");
   const [selectedStaffId, setSelectedStaffId] = useState<string>(
     editingSlot?.staffId || ""
@@ -53,7 +55,9 @@ export function AssignmentModal({
     setSelectedStaffId(member._id);
     setPersonName(member.name);
     setPhone(member.phone || "");
-    setRole(member.role || "Trực ca");
+    setRole(
+      member.isAbsent || member.role === "Vắng mặt" ? "Vắng mặt" : "Trực ca"
+    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -202,6 +206,7 @@ export function AssignmentModal({
             <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-2.5">
               {staffList.map((member) => {
                 const active = selectedStaffId === member._id;
+                const absent = member.isAbsent || member.role === "Vắng mặt";
                 return (
                   <button
                     key={member._id}
@@ -210,10 +215,13 @@ export function AssignmentModal({
                     className={`rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
                       active
                         ? "bg-blue-600 text-white shadow-xs"
-                        : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-blue-50 hover:text-blue-700"
+                        : absent
+                          ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100"
+                          : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-blue-50 hover:text-blue-700"
                     }`}
                   >
                     {member.name}
+                    {absent ? " (Vắng)" : ""}
                   </button>
                 );
               })}
@@ -248,15 +256,18 @@ export function AssignmentModal({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                Vai trò / Vị trí
+                Trạng thái
               </label>
-              <input
-                type="text"
+              <select
                 value={role}
-                onChange={(e) => setRole(e.target.value)}
-                placeholder="Trực chính, Kỹ thuật..."
-                className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 outline-none focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
-              />
+                onChange={(e) =>
+                  setRole(e.target.value as "Trực ca" | "Vắng mặt")
+                }
+                className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-900 outline-none focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
+              >
+                <option value="Trực ca">Trực ca</option>
+                <option value="Vắng mặt">Vắng mặt</option>
+              </select>
             </div>
 
             <div>
