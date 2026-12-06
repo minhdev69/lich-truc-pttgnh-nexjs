@@ -28,6 +28,7 @@ export function PwaInstaller() {
 
     const standalone =
       window.matchMedia("(display-mode: standalone)").matches ||
+      window.matchMedia("(display-mode: fullscreen)").matches ||
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       Boolean((window.navigator as any).standalone);
     setIsStandalone(standalone);

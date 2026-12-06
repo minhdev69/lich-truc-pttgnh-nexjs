@@ -26,6 +26,23 @@ body {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Trải nghiệm toàn màn hình mượt như app gốc khi mở từ màn hình chính (Safari / Chrome PWA) */
+@media all and (display-mode: standalone), all and (display-mode: fullscreen) {
+  html,
+  body {
+    min-height: 100dvh;
+    overscroll-behavior: none;
+    -webkit-touch-callout: none;
+  }
+
+  header,
+  nav,
+  button {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
