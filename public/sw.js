@@ -1,4 +1,4 @@
-const CACHE_NAME = "lich-truc-v1";
+const CACHE_NAME = "lich-truc-v2";
 const STATIC_ASSETS = [
   "/",
   "/manifest.webmanifest",

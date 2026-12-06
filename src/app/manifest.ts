@@ -7,7 +7,7 @@ export default function manifest(): MetadataRoute.Manifest {
     short_name: "Lịch Trực",
     description:
       "Ứng dụng xếp lịch trực Ca Sáng (06:00-18:00) & Ca Đêm (18:00-06:00), tự động cân bằng thời lượng trực theo nhân sự.",
-    start_url: "/?source=pwa",
+    start_url: "/",
     scope: "/",
     display: "standalone",
     display_override: ["standalone", "fullscreen"],
