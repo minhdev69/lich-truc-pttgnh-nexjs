@@ -21,6 +21,7 @@ import {
   formatClockVietnamese,
   formatDateDDMMYYYY,
   formatDelta,
+  formatDuration,
   getVietnameseWeekdayLabel,
   type ComputedShiftSummary,
   type ComputedSlot,
@@ -694,8 +695,11 @@ export function ScheduleTableView({
                             disabled={isRowBusy}
                             onClick={() =>
                               onRequestDelete({
+                                date,
                                 daySlot: daySlot || null,
                                 nightSlot: nightSlot || null,
+                                daySlots: day.slots,
+                                nightSlots: night.slots,
                                 dayPeopleCount: day.peopleCount,
                                 nightPeopleCount: night.peopleCount,
                               })
@@ -711,6 +715,52 @@ export function ScheduleTableView({
                   </tr>
                 );
               })}
+              {((day.uncoveredMinutes ?? 0) > 0 && day.slots.length > 0) ||
+              ((night.uncoveredMinutes ?? 0) > 0 && night.slots.length > 0) ? (
+                <tr className="bg-red-50/70 text-xs font-semibold text-red-700">
+                  <td className="border-r border-slate-200/70 px-3 py-2.5 text-center">
+                    <AlertTriangle className="mx-auto h-4 w-4 text-red-500" />
+                  </td>
+                  <td className="border-r border-slate-200/70 px-4 py-2.5">
+                    Khung giờ trống chưa có người trực (giữ nguyên ca đã/đang trực)
+                  </td>
+                  <td className="border-r border-slate-200/70 px-3 py-2.5 text-center tabular-nums">
+                    {(day.uncoveredMinutes ?? 0) > 0 &&
+                    day.slots.length > 0 &&
+                    day.uncoveredStartTime &&
+                    day.uncoveredEndTime ? (
+                      <span>
+                        {formatClockVietnamese(day.uncoveredStartTime)} –{" "}
+                        {formatClockVietnamese(day.uncoveredEndTime)} (
+                        {formatDuration(day.uncoveredMinutes!)})
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2.5 text-center tabular-nums">
+                    {(night.uncoveredMinutes ?? 0) > 0 &&
+                    night.slots.length > 0 &&
+                    night.uncoveredStartTime &&
+                    night.uncoveredEndTime ? (
+                      <span>
+                        {formatClockVietnamese(night.uncoveredStartTime)} –{" "}
+                        {formatClockVietnamese(night.uncoveredEndTime)} (
+                        {formatDuration(night.uncoveredMinutes!)})
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
+                  </td>
+                  {isAdmin && (
+                    <td className="border-l border-slate-200/70 px-2.5 py-2.5 text-center">
+                      <span className="text-[11px] font-bold text-red-600">
+                        Cần bổ sung
+                      </span>
+                    </td>
+                  )}
+                </tr>
+              ) : null}
             </tbody>
           </table>
         </div>

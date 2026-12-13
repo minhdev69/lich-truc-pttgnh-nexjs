@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Calendar,
   CalendarDays,
@@ -22,14 +22,23 @@ import {
   LayoutGrid,
   FileDown,
   RotateCw,
+  RotateCcw,
+  Save,
+  Undo2,
   Trash2,
 } from "lucide-react";
 import {
   addDaysToDateString,
+  computeDurationsAfterAddition,
+  computeDurationsAfterDeletion,
+  computeShiftSlots,
   formatDateDDMMYYYY,
   getMondayOfWeek,
   getVietnamDateString,
+  isSlotCurrentlyActive,
+  type ComputedShiftSummary,
   type ComputedSlot,
+  type RawAssignment,
   type ShiftType,
 } from "@/lib/shift-calculator";
 import type {
@@ -51,7 +60,10 @@ import {
 } from "@/components/PersonContactModal";
 import { RotateWeekModal } from "@/components/RotateWeekModal";
 import { AuthModal } from "@/components/AuthModal";
-import { AssignmentModal } from "@/components/AssignmentModal";
+import {
+  AssignmentModal,
+  type AssignmentDraftPayload,
+} from "@/components/AssignmentModal";
 import { WeekOverview } from "@/components/WeekOverview";
 import { StaffPanel } from "@/components/StaffPanel";
 import { PwaInstaller } from "@/components/PwaInstaller";
@@ -62,6 +74,130 @@ type ScheduleViewMode = "table" | "week-table" | "cards";
 interface ToastState {
   message: string;
   type: "success" | "error";
+}
+
+interface PendingNewStaffItem {
+  personName: string;
+  phone?: string;
+  role?: string;
+}
+
+interface DayDraftSnapshot {
+  day: RawAssignment[];
+  night: RawAssignment[];
+  pendingNewStaff: PendingNewStaffItem[];
+}
+
+interface DayDraftState {
+  date: string;
+  current: DayDraftSnapshot;
+  history: DayDraftSnapshot[];
+}
+
+function makeClientSlotId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `draft_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function toRawAssignmentsFromShift(shift: ComputedShiftSummary): RawAssignment[] {
+  return shift.slots.map((slot, idx) => ({
+    _id: slot._id,
+    staffId: slot.staffId,
+    personName: slot.personName,
+    phone: slot.phone || "",
+    role: slot.role || "Trực ca",
+    note: slot.note || "",
+    avatar: slot.avatar || "",
+    order: idx,
+    ...(shift.hasCustomDurations
+      ? { durationMinutes: slot.durationMinutes }
+      : {}),
+  }));
+}
+
+function applyDurationsToAssignments(
+  items: RawAssignment[],
+  durations: number[] | null
+): RawAssignment[] {
+  return items.map((item, idx) => {
+    const next: RawAssignment = {
+      ...item,
+      order: idx,
+    };
+    const dur = durations?.[idx];
+    if (typeof dur === "number" && dur > 0) {
+      next.durationMinutes = dur;
+    } else {
+      delete next.durationMinutes;
+    }
+    return next;
+  });
+}
+
+function moveAssignmentInList(
+  list: RawAssignment[],
+  slotId: string,
+  direction: "up" | "down"
+): RawAssignment[] {
+  const index = list.findIndex((s) => s._id === slotId);
+  if (index === -1) return list;
+  const targetIndex = direction === "up" ? index - 1 : index + 1;
+  if (targetIndex < 0 || targetIndex >= list.length) return list;
+
+  const hasCustomDurations = list.some(
+    (s) => typeof s.durationMinutes === "number" && s.durationMinutes > 0
+  );
+  const prevDurationsByPosition = hasCustomDurations
+    ? list.map((s) => s.durationMinutes)
+    : null;
+
+  const next = list.map((s) => ({ ...s }));
+  const [moved] = next.splice(index, 1);
+  next.splice(targetIndex, 0, moved);
+
+  return next.map((item, idx) => {
+    const updated: RawAssignment = { ...item, order: idx };
+    if (prevDurationsByPosition) {
+      const dur = prevDurationsByPosition[idx];
+      if (typeof dur === "number" && dur > 0) {
+        updated.durationMinutes = dur;
+      } else {
+        delete updated.durationMinutes;
+      }
+    }
+    return updated;
+  });
+}
+
+function deleteSlotFromDraftList(
+  date: string,
+  shiftType: ShiftType,
+  list: RawAssignment[],
+  slotId: string,
+  now: Date
+): {
+  nextList: RawAssignment[];
+  recalc: ReturnType<typeof computeDurationsAfterDeletion> | null;
+} {
+  const deleteIndex = list.findIndex((s) => s._id === slotId);
+  if (deleteIndex === -1) {
+    return { nextList: list, recalc: null };
+  }
+  const computed = computeShiftSlots(date, shiftType, list);
+  const recalc = computeDurationsAfterDeletion(
+    date,
+    shiftType,
+    computed.slots,
+    deleteIndex,
+    now
+  );
+  const remaining = list.filter((_, idx) => idx !== deleteIndex);
+  return {
+    nextList: applyDurationsToAssignments(remaining, recalc.durations),
+    recalc,
+  };
 }
 
 function formatVietnameseFullDate(dateStr: string): string {
@@ -122,6 +258,57 @@ export function DutyApp({
   } | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [draftState, setDraftState] = useState<DayDraftState | null>(null);
+  const [savingDraft, setSavingDraft] = useState<boolean>(false);
+
+  const isDirty = Boolean(draftState && draftState.date === selectedDate);
+  const unsavedSteps = isDirty ? draftState!.history.length : 0;
+
+  const displayedSchedule = useMemo<DayScheduleResponse | null>(() => {
+    if (!schedule) return null;
+    if (!draftState || draftState.date !== schedule.date) return schedule;
+
+    const draftDay = computeShiftSlots(
+      schedule.date,
+      "day",
+      draftState.current.day,
+      {
+        updatedAt: schedule.day.updatedAt,
+        updatedBy: schedule.day.updatedBy,
+      }
+    );
+    const draftNight = computeShiftSlots(
+      schedule.date,
+      "night",
+      draftState.current.night,
+      {
+        updatedAt: schedule.night.updatedAt,
+        updatedBy: schedule.night.updatedBy,
+      }
+    );
+
+    return {
+      ...schedule,
+      day: draftDay,
+      night: draftNight,
+    };
+  }, [schedule, draftState]);
+
+  const activeDaySlotId = useMemo(() => {
+    if (!displayedSchedule) return null;
+    const found = displayedSchedule.day.slots.find((slot) =>
+      isSlotCurrentlyActive(displayedSchedule.date, slot)
+    );
+    return found?._id ?? null;
+  }, [displayedSchedule]);
+
+  const activeNightSlotId = useMemo(() => {
+    if (!displayedSchedule) return null;
+    const found = displayedSchedule.night.slots.find((slot) =>
+      isSlotCurrentlyActive(displayedSchedule.date, slot)
+    );
+    return found?._id ?? null;
+  }, [displayedSchedule]);
 
   const notify = useCallback(
     (message: string, type: "success" | "error" = "success") => {
@@ -129,6 +316,104 @@ export function DutyApp({
     },
     []
   );
+
+  // Cảnh báo nếu đóng/tải lại trang khi còn thay đổi chưa lưu
+  useEffect(() => {
+    if (!isDirty) return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [isDirty]);
+
+  const requestChangeDate = useCallback(
+    (nextDate: string) => {
+      if (nextDate === selectedDate) return;
+      if (isDirty) {
+        const ok = window.confirm(
+          `Ngày ${formatDateDDMMYYYY(
+            selectedDate
+          )} đang có ${unsavedSteps} thay đổi chưa lưu. Chuyển ngày sẽ hủy các thay đổi chưa lưu này. Bạn có muốn tiếp tục?`
+        );
+        if (!ok) return;
+        setDraftState(null);
+      }
+      setSelectedDate(nextDate);
+    },
+    [selectedDate, isDirty, unsavedSteps]
+  );
+
+  const applyDraftMutation = useCallback(
+    (mutator: (prev: DayDraftSnapshot) => DayDraftSnapshot) => {
+      if (!schedule) return;
+      setDraftState((prev) => {
+        const base: DayDraftSnapshot =
+          prev && prev.date === schedule.date
+            ? prev.current
+            : {
+                day: toRawAssignmentsFromShift(schedule.day),
+                night: toRawAssignmentsFromShift(schedule.night),
+                pendingNewStaff: [],
+              };
+        const prevHistory = prev && prev.date === schedule.date ? prev.history : [];
+        const next = mutator(base);
+        return {
+          date: schedule.date,
+          current: next,
+          history: [...prevHistory, base],
+        };
+      });
+    },
+    [schedule]
+  );
+
+  const handleUndoDraft = useCallback(() => {
+    if (!draftState || draftState.date !== selectedDate) return;
+    if (draftState.history.length <= 1) {
+      setDraftState(null);
+      notify("Đã hoàn tác về bản lịch đã lưu gần nhất.", "success");
+      return;
+    }
+    const previous = draftState.history[draftState.history.length - 1];
+    setDraftState({
+      date: draftState.date,
+      current: previous,
+      history: draftState.history.slice(0, -1),
+    });
+    notify("Đã hoàn tác 1 thao tác.", "success");
+  }, [draftState, selectedDate, notify]);
+
+  const handleRestoreDraft = useCallback(() => {
+    if (!isDirty) return;
+    setDraftState(null);
+    notify(
+      `Đã khôi phục lịch trực ngày ${formatDateDDMMYYYY(selectedDate)} về bản đã lưu.`,
+      "success"
+    );
+  }, [isDirty, selectedDate, notify]);
+
+  // Hỗ trợ phím tắt Ctrl+Z / Cmd+Z để hoàn tác nhanh khi đang chỉnh sửa
+  useEffect(() => {
+    if (!isDirty || !isAdmin) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (isEditingInput) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndoDraft();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDirty, isAdmin, handleUndoDraft]);
 
   useEffect(() => {
     if (!toast) return;
@@ -218,54 +503,228 @@ export function DutyApp({
   }, [selectedDate, fetchSchedule]);
 
   const handleLogout = async () => {
+    if (isDirty) {
+      const ok = window.confirm(
+        `Bạn còn ${unsavedSteps} thay đổi chưa lưu. Đăng xuất sẽ hủy các thay đổi chưa lưu này. Tiếp tục?`
+      );
+      if (!ok) return;
+      setDraftState(null);
+    }
     await fetch("/api/auth/logout", { method: "POST" });
     setAdmin(null);
     notify("Đã đăng xuất. Chuyển về chế độ chỉ xem.", "success");
   };
 
-  const handleDeleteSlot = async (shiftType: ShiftType, slot: ComputedSlot) => {
+  const handleSaveDraft = async () => {
+    if (!draftState || draftState.date !== selectedDate) return;
+    setSavingDraft(true);
     try {
-      const res = await fetch(`/api/schedules/assignments/${slot._id}`, {
-        method: "DELETE",
+      const res = await fetch("/api/schedules/actions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_day",
+          date: selectedDate,
+          daySlots: draftState.current.day.map((s) => ({
+            id: s._id,
+            personName: s.personName,
+            phone: s.phone || "",
+            role: s.role || "Trực ca",
+            note: s.note || "",
+            avatar: s.avatar || "",
+            ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
+              ? { durationMinutes: s.durationMinutes }
+              : {}),
+          })),
+          nightSlots: draftState.current.night.map((s) => ({
+            id: s._id,
+            personName: s.personName,
+            phone: s.phone || "",
+            role: s.role || "Trực ca",
+            note: s.note || "",
+            avatar: s.avatar || "",
+            ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
+              ? { durationMinutes: s.durationMinutes }
+              : {}),
+          })),
+          newStaff: draftState.current.pendingNewStaff,
+        }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        notify(data.error || "Không thể xóa phân công.", "error");
+        notify(data.error || "Không thể lưu lịch trực.", "error");
         return;
       }
-      await fetchSchedule(selectedDate, true);
-      const nextCount = data.shift?.peopleCount ?? 0;
-      const nextDur = data.shift?.averageDurationLabel ?? "—";
+      setDraftState(null);
+      setWeekReloadKey((k) => k + 1);
+      await Promise.all([fetchSchedule(selectedDate, true), fetchStaff()]);
       notify(
-        nextCount > 0
-          ? `Đã xóa ${slot.personName}. Giờ trực của ${nextCount} người còn lại tăng lên ${nextDur}/người.`
-          : `Đã xóa ${slot.personName}. ${shiftType === "day" ? "Ca Sáng" : "Ca Đêm"} hiện chưa có người trực.`,
+        data.message ||
+          `Đã lưu lịch trực ngày ${formatDateDDMMYYYY(selectedDate)} thành công.`,
         "success"
       );
     } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
+      notify("Lỗi kết nối máy chủ khi lưu lịch trực.", "error");
+    } finally {
+      setSavingDraft(false);
     }
+  };
+
+  const handleSubmitAssignmentDraft = (
+    mode: "add" | "edit",
+    shiftType: ShiftType,
+    payload: AssignmentDraftPayload,
+    editingSlot?: ComputedSlot | null
+  ) => {
+    if (!displayedSchedule) return;
+    const now = new Date();
+    const matchedStaff = staffList.find(
+      (s) =>
+        (payload.staffId && s._id === payload.staffId) ||
+        s.name === payload.personName
+    );
+    const resolvedAvatar =
+      payload.avatar || matchedStaff?.avatar || editingSlot?.avatar || "";
+
+    if (mode === "add") {
+      const currentRaw =
+        draftState && draftState.date === selectedDate
+          ? draftState.current[shiftType]
+          : toRawAssignmentsFromShift(displayedSchedule[shiftType]);
+      const currentComputed = computeShiftSlots(
+        selectedDate,
+        shiftType,
+        currentRaw
+      );
+      const recalc = computeDurationsAfterAddition(
+        selectedDate,
+        shiftType,
+        currentComputed.slots,
+        1,
+        now
+      );
+
+      applyDraftMutation((prev) => {
+        const list = prev[shiftType];
+        const newItem: RawAssignment = {
+          _id: makeClientSlotId(),
+          staffId: payload.staffId || matchedStaff?._id || null,
+          personName: payload.personName,
+          phone: payload.phone,
+          role: payload.role || "Trực ca",
+          note: payload.note,
+          avatar: resolvedAvatar,
+          order: list.length,
+        };
+        const updatedList = applyDurationsToAssignments(
+          [...list, newItem],
+          recalc.durations
+        );
+        const nextPendingStaff = payload.saveToStaff
+          ? [
+              ...prev.pendingNewStaff.filter(
+                (p) => p.personName !== payload.personName
+              ),
+              {
+                personName: payload.personName,
+                phone: payload.phone,
+                role: payload.role,
+              },
+            ]
+          : prev.pendingNewStaff;
+
+        return {
+          ...prev,
+          [shiftType]: updatedList,
+          pendingNewStaff: nextPendingStaff,
+        };
+      });
+
+      notify(
+        `Đã thêm tạm ${payload.personName} (${recalc.summaryPreview}). Nhấn 'Lưu thay đổi' để lưu chính thức.`,
+        "success"
+      );
+    } else if (editingSlot) {
+      applyDraftMutation((prev) => {
+        const updatedList = prev[shiftType].map((item) =>
+          item._id === editingSlot._id
+            ? {
+                ...item,
+                personName: payload.personName,
+                phone: payload.phone,
+                role: payload.role,
+                note: payload.note,
+                avatar: resolvedAvatar,
+              }
+            : item
+        );
+        return {
+          ...prev,
+          [shiftType]: updatedList,
+        };
+      });
+      notify(
+        `Đã sửa tạm thông tin cho ${payload.personName}. Nhấn 'Lưu thay đổi' để lưu chính thức.`,
+        "success"
+      );
+    }
+  };
+
+  const handleDeleteSlot = async (shiftType: ShiftType, slot: ComputedSlot) => {
+    if (!displayedSchedule) return;
+    const now = new Date();
+    const currentRaw =
+      draftState && draftState.date === selectedDate
+        ? draftState.current[shiftType]
+        : toRawAssignmentsFromShift(displayedSchedule[shiftType]);
+    const { recalc } = deleteSlotFromDraftList(
+      selectedDate,
+      shiftType,
+      currentRaw,
+      slot._id,
+      now
+    );
+
+    applyDraftMutation((prev) => {
+      const res = deleteSlotFromDraftList(
+        selectedDate,
+        shiftType,
+        prev[shiftType],
+        slot._id,
+        now
+      );
+      return {
+        ...prev,
+        [shiftType]: res.nextList,
+      };
+    });
+
+    notify(
+      recalc
+        ? `Đã xóa tạm ${slot.personName}. ${recalc.summaryPreview}. Nhấn 'Lưu thay đổi' hoặc 'Khôi phục'.`
+        : `Đã xóa tạm ${slot.personName}. Nhấn 'Lưu thay đổi' hoặc 'Khôi phục'.`,
+      "success"
+    );
   };
 
   const handleMoveSlot = async (
     slot: ComputedSlot,
     direction: "up" | "down"
   ) => {
-    try {
-      const res = await fetch(`/api/schedules/assignments/${slot._id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ move: direction }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notify(data.error || "Không thể đổi thứ tự.", "error");
-        return;
-      }
-      await fetchSchedule(selectedDate, true);
-    } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
-    }
+    if (!displayedSchedule) return;
+    const inDay = displayedSchedule.day.slots.some((s) => s._id === slot._id);
+    const inNight = displayedSchedule.night.slots.some(
+      (s) => s._id === slot._id
+    );
+    if (!inDay && !inNight) return;
+
+    applyDraftMutation((prev) => ({
+      ...prev,
+      day: inDay ? moveAssignmentInList(prev.day, slot._id, direction) : prev.day,
+      night: inNight
+        ? moveAssignmentInList(prev.night, slot._id, direction)
+        : prev.night,
+    }));
   };
 
   const handleMoveRowBoth = async (
@@ -273,152 +732,145 @@ export function DutyApp({
     nightSlot: ComputedSlot,
     direction: "up" | "down"
   ) => {
-    try {
-      const resDay = await fetch(`/api/schedules/assignments/${daySlot._id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ move: direction }),
-      });
-      if (!resDay.ok) {
-        const d = await resDay.json().catch(() => ({}));
-        notify(d.error || "Không thể đổi thứ tự Ca Sáng.", "error");
-        return;
-      }
-      const resNight = await fetch(
-        `/api/schedules/assignments/${nightSlot._id}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ move: direction }),
-        }
-      );
-      if (!resNight.ok) {
-        const n = await resNight.json().catch(() => ({}));
-        notify(n.error || "Không thể đổi thứ tự Ca Đêm.", "error");
-      }
-      await fetchSchedule(selectedDate, true);
-    } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
-    }
+    applyDraftMutation((prev) => ({
+      ...prev,
+      day: moveAssignmentInList(prev.day, daySlot._id, direction),
+      night: moveAssignmentInList(prev.night, nightSlot._id, direction),
+    }));
   };
 
   const handleDeleteRowBoth = async (
     daySlot: ComputedSlot,
     nightSlot: ComputedSlot
   ) => {
-    try {
-      const resDay = await fetch(`/api/schedules/assignments/${daySlot._id}`, {
-        method: "DELETE",
-      });
-      const dataDay = await resDay.json().catch(() => ({}));
-      if (!resDay.ok) {
-        notify(dataDay.error || "Không thể xóa phân công Ca Sáng.", "error");
-        return;
-      }
-      const resNight = await fetch(
-        `/api/schedules/assignments/${nightSlot._id}`,
-        {
-          method: "DELETE",
-        }
+    if (!displayedSchedule) return;
+    const now = new Date();
+    applyDraftMutation((prev) => {
+      const dayRes = deleteSlotFromDraftList(
+        selectedDate,
+        "day",
+        prev.day,
+        daySlot._id,
+        now
       );
-      if (!resNight.ok) {
-        const dataNight = await resNight.json().catch(() => ({}));
-        notify(dataNight.error || "Không thể xóa phân công Ca Đêm.", "error");
-      }
-      await fetchSchedule(selectedDate, true);
-      const nextCount = dataDay.shift?.peopleCount ?? 0;
-      const nextDur = dataDay.shift?.averageDurationLabel ?? "—";
-      notify(
-        nextCount > 0
-          ? `Đã xóa ${daySlot.personName} khỏi cả 2 ca. Thời lượng cập nhật: ${nextDur} (${nextCount} người).`
-          : `Đã xóa ${daySlot.personName}. Ngày này hiện chưa có người trực.`,
-        "success"
+      const nightRes = deleteSlotFromDraftList(
+        selectedDate,
+        "night",
+        prev.night,
+        nightSlot._id,
+        now
       );
-    } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
-    }
+      return {
+        ...prev,
+        day: dayRes.nextList,
+        night: nightRes.nextList,
+      };
+    });
+
+    notify(
+      `Đã xóa tạm ${daySlot.personName} khỏi cả 2 ca (chưa tự lưu). Nhấn 'Lưu thay đổi' để xác nhận hoặc 'Khôi phục' nếu xóa nhầm.`,
+      "success"
+    );
   };
 
   const handleQuickFill = async (shiftType: ShiftType) => {
-    try {
-      const res = await fetch("/api/schedules/actions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "fill_standard",
-          date: selectedDate,
-          shiftType,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notify(data.error || "Không thể tạo nhanh ca trực.", "error");
-        return;
-      }
-      await fetchSchedule(selectedDate, true);
-      const filledCount = data.shift?.peopleCount ?? 0;
-      const filledDur = data.shift?.averageDurationLabel ?? "—";
-      notify(
-        `Đã điền ${filledCount} người (${filledDur}/người) cho ${
-          shiftType === "day" ? "Ca Sáng" : "Ca Đêm"
-        }.`,
-        "success"
-      );
-    } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
+    const activeStaff = staffList.filter(
+      (s) => !s.isAbsent && s.role !== "Vắng mặt"
+    );
+    if (activeStaff.length === 0) {
+      notify("Không có nhân sự nào ở trạng thái Trực ca để điền.", "error");
+      return;
     }
+
+    const filled: RawAssignment[] = activeStaff.map((member, idx) => ({
+      _id: makeClientSlotId(),
+      staffId: member._id,
+      personName: member.name,
+      phone: member.phone || "",
+      role: "Trực ca",
+      note: "",
+      avatar: member.avatar || "",
+      order: idx,
+    }));
+
+    applyDraftMutation((prev) => ({
+      ...prev,
+      [shiftType]: filled,
+    }));
+
+    notify(
+      `Đã điền tạm ${filled.length} người cho ${
+        shiftType === "day" ? "Ca Sáng" : "Ca Đêm"
+      }. Nhấn 'Lưu thay đổi' để lưu chính thức.`,
+      "success"
+    );
   };
 
   const handleCopyYesterday = async (shiftType?: ShiftType) => {
     const yesterday = addDaysToDateString(selectedDate, -1);
     try {
-      const res = await fetch("/api/schedules/actions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "copy_from_date",
-          sourceDate: yesterday,
-          targetDate: selectedDate,
-          ...(shiftType ? { shiftType } : {}),
-        }),
+      const res = await fetch(`/api/schedules?date=${yesterday}`, {
+        cache: "no-store",
       });
-      const data = await res.json();
+      const data = (await res.json()) as DayScheduleResponse & { error?: string };
       if (!res.ok) {
-        notify(data.error || "Không thể sao chép từ hôm qua.", "error");
+        notify(data.error || "Không thể tải lịch hôm qua để sao chép.", "error");
         return;
       }
-      await fetchSchedule(selectedDate, true);
-      notify(data.message || "Đã sao chép lịch từ hôm qua.", "success");
+
+      const cloneFromComputed = (slots: ComputedSlot[]): RawAssignment[] =>
+        slots.map((s, idx) => ({
+          _id: makeClientSlotId(),
+          staffId: s.staffId || null,
+          personName: s.personName,
+          phone: s.phone || "",
+          role: s.role || "Trực ca",
+          note: s.note || "",
+          avatar: s.avatar || "",
+          order: idx,
+        }));
+
+      const copyDay = !shiftType || shiftType === "day";
+      const copyNight = !shiftType || shiftType === "night";
+      const dayCloned = copyDay ? cloneFromComputed(data.day.slots) : [];
+      const nightCloned = copyNight ? cloneFromComputed(data.night.slots) : [];
+
+      if (dayCloned.length === 0 && nightCloned.length === 0) {
+        notify(
+          `Ngày ${formatDateDDMMYYYY(yesterday)} chưa có dữ liệu để sao chép.`,
+          "error"
+        );
+        return;
+      }
+
+      applyDraftMutation((prev) => ({
+        ...prev,
+        day: copyDay && dayCloned.length > 0 ? dayCloned : prev.day,
+        night: copyNight && nightCloned.length > 0 ? nightCloned : prev.night,
+      }));
+
+      notify(
+        `Đã chép tạm lịch từ ngày ${formatDateDDMMYYYY(
+          yesterday
+        )}. Nhấn 'Lưu thay đổi' để lưu chính thức.`,
+        "success"
+      );
     } catch {
       notify("Lỗi kết nối máy chủ.", "error");
     }
   };
 
   const handleClearShift = async (shiftType: ShiftType) => {
-    try {
-      const res = await fetch("/api/schedules/actions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "clear_shift",
-          date: selectedDate,
-          shiftType,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notify(data.error || "Không thể xóa ca trực.", "error");
-        return;
-      }
-      setWeekReloadKey((k) => k + 1);
-      await fetchSchedule(selectedDate, true);
-      notify(
-        `Đã xóa toàn bộ phân công ${shiftType === "day" ? "Ca Sáng" : "Ca Đêm"}.`,
-        "success"
-      );
-    } catch {
-      notify("Lỗi kết nối máy chủ.", "error");
-    }
+    applyDraftMutation((prev) => ({
+      ...prev,
+      [shiftType]: [],
+    }));
+    notify(
+      `Đã xóa tạm toàn bộ ${
+        shiftType === "day" ? "Ca Sáng" : "Ca Đêm"
+      }. Nhấn 'Khôi phục' để hoàn tác hoặc 'Lưu thay đổi' để xác nhận.`,
+      "success"
+    );
   };
 
   const handleClearWeek = async (weekStartDate: string) => {
@@ -459,22 +911,32 @@ export function DutyApp({
 
   const currentShiftPeopleCount =
     assignmentModal?.shiftType === "day"
-      ? schedule?.day.peopleCount ?? 0
-      : schedule?.night.peopleCount ?? 0;
+      ? displayedSchedule?.day.peopleCount ?? 0
+      : displayedSchedule?.night.peopleCount ?? 0;
+
+  const currentShiftSlots =
+    assignmentModal?.shiftType === "day"
+      ? displayedSchedule?.day.slots ?? []
+      : displayedSchedule?.night.slots ?? [];
 
   const exportDocxHref = `/api/schedules/export-docx?startDate=${selectedWeekMonday}&days=7`;
 
   const openDeleteFromCard = (shiftType: ShiftType, slot: ComputedSlot) => {
-    if (!schedule) return;
+    if (!displayedSchedule) return;
     const otherSlots =
-      shiftType === "day" ? schedule.night.slots : schedule.day.slots;
+      shiftType === "day"
+        ? displayedSchedule.night.slots
+        : displayedSchedule.day.slots;
     const matchingOther =
       otherSlots.find((s) => s.personName === slot.personName) || null;
     setDeleteTarget({
+      date: displayedSchedule.date,
       daySlot: shiftType === "day" ? slot : matchingOther,
       nightSlot: shiftType === "night" ? slot : matchingOther,
-      dayPeopleCount: schedule.day.peopleCount,
-      nightPeopleCount: schedule.night.peopleCount,
+      daySlots: displayedSchedule.day.slots,
+      nightSlots: displayedSchedule.night.slots,
+      dayPeopleCount: displayedSchedule.day.peopleCount,
+      nightPeopleCount: displayedSchedule.night.peopleCount,
     });
   };
 
@@ -486,8 +948,8 @@ export function DutyApp({
     const matchedStaff = staffList.find((s) => s.name === slot.personName);
     const otherSlots =
       shiftType === "day"
-        ? schedule?.night.slots ?? []
-        : schedule?.day.slots ?? [];
+        ? displayedSchedule?.night.slots ?? []
+        : displayedSchedule?.day.slots ?? [];
     const matchingOther =
       otherSlots.find((s) => s.personName === slot.personName) || null;
     setContactTarget({
@@ -497,7 +959,7 @@ export function DutyApp({
       note: slot.note || "",
       avatar: slot.avatar || matchedStaff?.avatar || "",
       color: matchedStaff?.color,
-      date: schedule?.date || selectedDate,
+      date: displayedSchedule?.date || selectedDate,
       daySlot: shiftType === "day" ? slot : matchingOther,
       nightSlot: shiftType === "night" ? slot : matchingOther,
       isLive,
@@ -708,7 +1170,7 @@ export function DutyApp({
                 <button
                   type="button"
                   onClick={() =>
-                    setSelectedDate((d) => addDaysToDateString(d, -1))
+                    requestChangeDate(addDaysToDateString(selectedDate, -1))
                   }
                   className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-slate-700 transition hover:bg-slate-100 active:scale-95"
                   title="Ngày hôm trước"
@@ -722,14 +1184,14 @@ export function DutyApp({
                       type="date"
                       value={selectedDate}
                       onChange={(e) => {
-                        if (e.target.value) setSelectedDate(e.target.value);
+                        if (e.target.value) requestChangeDate(e.target.value);
                       }}
                       className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 tabular-nums text-xs font-bold text-slate-900 outline-none focus:border-blue-500"
                     />
                     {selectedDate !== todayVN && (
                       <button
                         type="button"
-                        onClick={() => setSelectedDate(getVietnamDateString())}
+                        onClick={() => requestChangeDate(getVietnamDateString())}
                         className="rounded-xl bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 hover:bg-blue-100"
                       >
                         Hôm nay
@@ -744,7 +1206,7 @@ export function DutyApp({
                 <button
                   type="button"
                   onClick={() =>
-                    setSelectedDate((d) => addDaysToDateString(d, 1))
+                    requestChangeDate(addDaysToDateString(selectedDate, 1))
                   }
                   className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-slate-700 transition hover:bg-slate-100 active:scale-95"
                   title="Ngày hôm sau"
@@ -792,7 +1254,7 @@ export function DutyApp({
                     <button
                       key={d}
                       type="button"
-                      onClick={() => setSelectedDate(d)}
+                      onClick={() => requestChangeDate(d)}
                       className={`shrink-0 rounded-full px-3 py-1 tabular-nums text-xs font-semibold transition ${
                         isActive
                           ? "bg-blue-600 text-white shadow-xs"
@@ -853,6 +1315,14 @@ export function DutyApp({
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={exportDocxHref}
+                  onClick={(e) => {
+                    if (isDirty) {
+                      const proceed = window.confirm(
+                        "Bạn đang có thay đổi chưa lưu. File Word sẽ xuất theo dữ liệu đã lưu trên máy chủ. Nhấn OK để vẫn xuất, hoặc Cancel để quay lại bấm 'Lưu thay đổi' trước."
+                      );
+                      if (!proceed) e.preventDefault();
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-700 transition hover:bg-emerald-100 active:scale-[0.98]"
                 >
                   <FileDown className="h-3.5 w-3.5" />
@@ -923,6 +1393,82 @@ export function DutyApp({
               </div>
             )}
 
+            {/* Thanh điều khiển Lưu / Khôi phục / Hoàn tác cho chỉnh sửa phía Client */}
+            {isAdmin && viewMode !== "week-table" && (
+              <div
+                className={`sticky top-[65px] z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-3xl border px-4 py-2.5 transition ${
+                  isDirty
+                    ? "border-amber-300 bg-amber-50/95 shadow-md backdrop-blur-md"
+                    : "border-slate-200/90 bg-white/95 shadow-xs backdrop-blur-xs"
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs">
+                  {isDirty ? (
+                    <>
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-500 animate-pulse" />
+                      <span className="font-bold text-amber-950">
+                        Chưa lưu ({unsavedSteps} thao tác)
+                      </span>
+                      <span className="hidden text-amber-800 sm:inline">
+                        • Thêm/sửa/xóa chỉ lưu khi bạn nhấn &ldquo;Lưu thay đổi&rdquo;
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-medium text-slate-500">
+                      Chỉnh sửa tạm trên trình duyệt (không tự lưu khi xóa) • Nhấn{" "}
+                      <strong className="text-slate-700">Lưu</strong> để xác nhận hoặc{" "}
+                      <strong className="text-slate-700">Khôi phục</strong> nếu thao tác nhầm.
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  {isDirty && (
+                    <button
+                      type="button"
+                      disabled={savingDraft}
+                      onClick={handleUndoDraft}
+                      title="Hoàn tác 1 thao tác gần nhất (Ctrl+Z)"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-bold text-amber-900 transition hover:bg-amber-100/70 active:scale-[0.98] disabled:opacity-50"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      Hoàn tác
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={!isDirty || savingDraft}
+                    onClick={handleRestoreDraft}
+                    title="Khôi phục toàn bộ lịch ngày này về bản đã lưu gần nhất"
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition active:scale-[0.98] ${
+                      isDirty
+                        ? "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                        : "border-slate-200 bg-slate-50 text-slate-400"
+                    } disabled:cursor-not-allowed disabled:opacity-55`}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Khôi phục
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!isDirty || savingDraft}
+                    onClick={handleSaveDraft}
+                    title="Lưu tất cả thay đổi của ngày này vào cơ sở dữ liệu"
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold shadow-xs transition active:scale-[0.98] ${
+                      isDirty
+                        ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                        : "bg-slate-200 text-slate-500"
+                    } disabled:cursor-not-allowed disabled:opacity-60`}
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingDraft ? "Đang lưu..." : "Lưu thay đổi"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Bảng lịch trực (mặc định: Bảng ngày; có thể chuyển Bảng cả tuần tinh gọn hoặc Thẻ 2 ca) */}
             {viewMode === "week-table" ? (
               <WeekTableView
@@ -935,36 +1481,26 @@ export function DutyApp({
                 searchQuery={searchQuery}
                 isAdmin={isAdmin}
                 showNavHeader={true}
-                onChangeStartDate={(newMon) => setSelectedDate(newMon)}
+                onChangeStartDate={(newMon) => requestChangeDate(newMon)}
                 onSelectDate={(date) => {
-                  setSelectedDate(date);
+                  requestChangeDate(date);
                   setViewMode("table");
                 }}
                 onOpenRotateModal={() => setShowRotateModal(true)}
                 onClearWeek={handleClearWeek}
               />
-            ) : loading && !schedule ? (
+            ) : loading && !displayedSchedule ? (
               <div className="h-[460px] animate-pulse rounded-3xl border border-slate-200 bg-white" />
             ) : (
-              schedule &&
+              displayedSchedule &&
               (viewMode === "table" ? (
                 <ScheduleTableView
-                  date={schedule.date}
-                  day={schedule.day}
-                  night={schedule.night}
+                  date={displayedSchedule.date}
+                  day={displayedSchedule.day}
+                  night={displayedSchedule.night}
                   isAdmin={isAdmin}
-                  activeDaySlotId={
-                    schedule.activeNow?.date === schedule.date &&
-                    schedule.activeNow?.shiftType === "day"
-                      ? schedule.activeNow.slot._id
-                      : null
-                  }
-                  activeNightSlotId={
-                    schedule.activeNow?.date === schedule.date &&
-                    schedule.activeNow?.shiftType === "night"
-                      ? schedule.activeNow.slot._id
-                      : null
-                  }
+                  activeDaySlotId={activeDaySlotId}
+                  activeNightSlotId={activeNightSlotId}
                   searchQuery={searchQuery}
                   onAddClick={(shiftType) =>
                     setAssignmentModal({
@@ -991,14 +1527,9 @@ export function DutyApp({
                   {(mobileShiftFilter === "all" ||
                     mobileShiftFilter === "day") && (
                     <ShiftCard
-                      shift={schedule.day}
+                      shift={displayedSchedule.day}
                       isAdmin={isAdmin}
-                      activeSlotId={
-                        schedule.activeNow?.date === schedule.date &&
-                        schedule.activeNow?.shiftType === "day"
-                          ? schedule.activeNow.slot._id
-                          : null
-                      }
+                      activeSlotId={activeDaySlotId}
                       searchQuery={searchQuery}
                       onAddClick={() =>
                         setAssignmentModal({
@@ -1029,14 +1560,9 @@ export function DutyApp({
                   {(mobileShiftFilter === "all" ||
                     mobileShiftFilter === "night") && (
                     <ShiftCard
-                      shift={schedule.night}
+                      shift={displayedSchedule.night}
                       isAdmin={isAdmin}
-                      activeSlotId={
-                        schedule.activeNow?.date === schedule.date &&
-                        schedule.activeNow?.shiftType === "night"
-                          ? schedule.activeNow.slot._id
-                          : null
-                      }
+                      activeSlotId={activeNightSlotId}
                       searchQuery={searchQuery}
                       onAddClick={() =>
                         setAssignmentModal({
@@ -1095,6 +1621,11 @@ export function DutyApp({
                   người: 2h00)
                 </span>
                 <span>
+                  • <strong>Vắng đột xuất giữa ca:</strong> khi xóa người trực,{" "}
+                  <strong>không cộng giờ</strong> vào người đã trực xong &amp;
+                  đang trực — chỉ cộng giờ cho <strong>những người chưa trực</strong>
+                </span>
+                <span>
                   • <strong>Tự xoay vòng tuần:</strong> Chỉ cần dựa vào lịch{" "}
                   <strong>Chủ nhật tuần trước</strong>
                 </span>
@@ -1112,7 +1643,7 @@ export function DutyApp({
             isAdmin={isAdmin}
             reloadKey={weekReloadKey}
             onSelectDate={(date) => {
-              setSelectedDate(date);
+              requestChangeDate(date);
               setViewMode("table");
               setActiveTab("schedule");
             }}
@@ -1191,16 +1722,17 @@ export function DutyApp({
           date={selectedDate}
           shiftType={assignmentModal.shiftType}
           currentPeopleCount={currentShiftPeopleCount}
+          currentSlots={currentShiftSlots}
           staffList={staffList}
           editingSlot={assignmentModal.editingSlot}
           onClose={() => setAssignmentModal(null)}
-          onSaved={async (msg) => {
-            setWeekReloadKey((k) => k + 1);
-            await Promise.all([
-              fetchSchedule(selectedDate, true),
-              fetchStaff(),
-            ]);
-            notify(msg, "success");
+          onSubmitDraft={(payload) => {
+            handleSubmitAssignmentDraft(
+              assignmentModal.mode,
+              assignmentModal.shiftType,
+              payload,
+              assignmentModal.editingSlot
+            );
           }}
         />
       )}
@@ -1220,15 +1752,12 @@ export function DutyApp({
           onClose={() => setDeleteTarget(null)}
           onDeleteDayOnly={async (slot) => {
             await handleDeleteSlot("day", slot);
-            setWeekReloadKey((k) => k + 1);
           }}
           onDeleteNightOnly={async (slot) => {
             await handleDeleteSlot("night", slot);
-            setWeekReloadKey((k) => k + 1);
           }}
           onDeleteBoth={async (daySlot, nightSlot) => {
             await handleDeleteRowBoth(daySlot, nightSlot);
-            setWeekReloadKey((k) => k + 1);
           }}
         />
       )}
@@ -1239,6 +1768,7 @@ export function DutyApp({
           todayVN={todayVN}
           onClose={() => setShowRotateModal(false)}
           onRotated={async (newStartDate, msg) => {
+            setDraftState(null);
             setSelectedDate(newStartDate);
             setWeekReloadKey((k) => k + 1);
             await fetchSchedule(newStartDate, true);

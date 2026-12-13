@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/auth";
-import type { ShiftType } from "@/lib/shift-calculator";
+import {
+  computeDurationsAfterDeletion,
+  type ShiftType,
+} from "@/lib/shift-calculator";
 import {
   buildComputedShiftFromDoc,
   ensureMaterializedDayEntry,
@@ -103,6 +106,13 @@ export async function PATCH(request: Request, context: RouteContext) {
       target.note = body.note.trim();
     }
 
+    const hasCustomDurations = list.some(
+      (s) => typeof s.durationMinutes === "number" && s.durationMinutes > 0
+    );
+    const prevDurationsByPosition = hasCustomDurations
+      ? list.map((s) => s.durationMinutes)
+      : null;
+
     if (body.move === "up" && index > 0) {
       const [item] = list.splice(index, 1);
       list.splice(index - 1, 0, item);
@@ -118,6 +128,18 @@ export async function PATCH(request: Request, context: RouteContext) {
         const [item] = list.splice(index, 1);
         list.splice(clamped, 0, item);
       }
+    }
+
+    // Nếu ca đang có khung giờ tùy chỉnh, giữ nguyên thời lượng theo từng vị trí khi đổi thứ tự người
+    if (prevDurationsByPosition) {
+      list.forEach((slotItem, idx) => {
+        const dur = prevDurationsByPosition[idx];
+        if (typeof dur === "number" && dur > 0) {
+          slotItem.durationMinutes = dur;
+        } else {
+          delete slotItem.durationMinutes;
+        }
+      });
     }
 
     syncLegacyAssignmentsArray(entry);
@@ -154,7 +176,33 @@ export async function DELETE(_request: Request, context: RouteContext) {
 
     const { date, shiftType, entry, index } = located;
     const list = shiftType === "day" ? entry.daySlots! : entry.nightSlots!;
+
+    // Tính trạng thái các ca trước khi xóa để không cộng giờ vào ca đã trực xong & đang trực
+    const currentShiftSummary = buildComputedShiftFromDoc(doc, date, shiftType);
+    const recalc = computeDurationsAfterDeletion(
+      date,
+      shiftType,
+      currentShiftSummary.slots,
+      index,
+      new Date()
+    );
+
     list.splice(index, 1);
+
+    if (recalc.durations) {
+      list.forEach((slotItem, i) => {
+        const dur = recalc.durations![i];
+        if (typeof dur === "number" && dur > 0) {
+          slotItem.durationMinutes = dur;
+        } else {
+          delete slotItem.durationMinutes;
+        }
+      });
+    } else {
+      list.forEach((slotItem) => {
+        delete slotItem.durationMinutes;
+      });
+    }
 
     syncLegacyAssignmentsArray(entry);
     await saveScheduleDataDoc(doc, auth.admin.username);
@@ -162,6 +210,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
     return NextResponse.json({
       success: true,
       shift: buildComputedShiftFromDoc(doc, date, shiftType),
+      recalc,
     });
   } catch (error) {
     console.error("DELETE /api/schedules/assignments/[id] error:", error);

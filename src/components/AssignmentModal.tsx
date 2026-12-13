@@ -4,20 +4,32 @@ import { useState } from "react";
 import { X, UserPlus, Pencil, Clock, Users } from "lucide-react";
 import {
   calculateShiftDurationPlan,
+  computeDurationsAfterAddition,
   type ComputedSlot,
   type ShiftType,
 } from "@/lib/shift-calculator";
 import type { StaffMember } from "@/components/types";
+
+export interface AssignmentDraftPayload {
+  personName: string;
+  phone: string;
+  role: "Trực ca" | "Vắng mặt";
+  note: string;
+  staffId?: string;
+  avatar?: string;
+  saveToStaff?: boolean;
+}
 
 interface AssignmentModalProps {
   mode: "add" | "edit";
   date: string;
   shiftType: ShiftType;
   currentPeopleCount: number;
+  currentSlots?: ComputedSlot[];
   staffList: StaffMember[];
   editingSlot?: ComputedSlot | null;
   onClose: () => void;
-  onSaved: (message: string) => Promise<void> | void;
+  onSubmitDraft: (payload: AssignmentDraftPayload) => void;
 }
 
 export function AssignmentModal({
@@ -25,10 +37,11 @@ export function AssignmentModal({
   date,
   shiftType,
   currentPeopleCount,
+  currentSlots = [],
   staffList,
   editingSlot,
   onClose,
-  onSaved,
+  onSubmitDraft,
 }: AssignmentModalProps) {
   const [personName, setPersonName] = useState(editingSlot?.personName || "");
   const [phone, setPhone] = useState(editingSlot?.phone || "");
@@ -39,13 +52,19 @@ export function AssignmentModal({
   const [selectedStaffId, setSelectedStaffId] = useState<string>(
     editingSlot?.staffId || ""
   );
+  const [selectedAvatar, setSelectedAvatar] = useState<string>(
+    editingSlot?.avatar || ""
+  );
   const [saveToStaff, setSaveToStaff] = useState(true);
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   const nextCount = mode === "add" ? currentPeopleCount + 1 : currentPeopleCount;
   const currentPlan = calculateShiftDurationPlan(currentPeopleCount);
   const nextPlan = calculateShiftDurationPlan(nextCount);
+  const additionPlan =
+    mode === "add" && currentSlots.length > 0
+      ? computeDurationsAfterAddition(date, shiftType, currentSlots, 1)
+      : null;
   const formatPlanLabel = (plan: ReturnType<typeof calculateShiftDurationPlan>) =>
     plan.earlyCount > 0
       ? `ca đầu ${plan.earlyDurationLabel} / ca sau ${plan.normalDurationLabel}`
@@ -53,6 +72,7 @@ export function AssignmentModal({
 
   const handleSelectStaff = (member: StaffMember) => {
     setSelectedStaffId(member._id);
+    setSelectedAvatar(member.avatar || "");
     setPersonName(member.name);
     setPhone(member.phone || "");
     setRole(
@@ -60,7 +80,7 @@ export function AssignmentModal({
     );
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
 
@@ -70,61 +90,16 @@ export function AssignmentModal({
       return;
     }
 
-    setLoading(true);
-    try {
-      if (mode === "add") {
-        const res = await fetch("/api/schedules/assignments", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            date,
-            shiftType,
-            personName: trimmedName,
-            phone: phone.trim(),
-            role: role.trim(),
-            note: note.trim(),
-            staffId: selectedStaffId || undefined,
-            saveToStaff: !selectedStaffId && saveToStaff,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setError(data.error || "Không thể thêm người trực.");
-          return;
-        }
-        const newAvg =
-          data.shift?.averageDurationLabel || formatPlanLabel(nextPlan);
-        await onSaved(
-          `Đã thêm ${trimmedName}. Thời gian trực cập nhật: ${newAvg} (${nextCount} người).`
-        );
-        onClose();
-      } else if (editingSlot) {
-        const res = await fetch(
-          `/api/schedules/assignments/${editingSlot._id}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              personName: trimmedName,
-              phone: phone.trim(),
-              role: role.trim(),
-              note: note.trim(),
-            }),
-          }
-        );
-        const data = await res.json();
-        if (!res.ok) {
-          setError(data.error || "Không thể cập nhật phân công.");
-          return;
-        }
-        await onSaved(`Đã cập nhật thông tin trực cho ${trimmedName}.`);
-        onClose();
-      }
-    } catch {
-      setError("Lỗi kết nối máy chủ.");
-    } finally {
-      setLoading(false);
-    }
+    onSubmitDraft({
+      personName: trimmedName,
+      phone: phone.trim(),
+      role,
+      note: note.trim(),
+      staffId: selectedStaffId || undefined,
+      avatar: selectedAvatar || undefined,
+      saveToStaff: mode === "add" && !selectedStaffId && saveToStaff,
+    });
+    onClose();
   };
 
   return (
@@ -181,6 +156,8 @@ export function AssignmentModal({
                 <>
                   Ca sẽ có <strong>1 người</strong> ({formatPlanLabel(nextPlan)}).
                 </>
+              ) : additionPlan?.mode === "upcoming_only" ? (
+                <span>{additionPlan.summaryPreview}.</span>
               ) : (
                 <>
                   Từ <strong>{currentPeopleCount} người</strong> (
@@ -245,7 +222,10 @@ export function AssignmentModal({
               value={personName}
               onChange={(e) => {
                 setPersonName(e.target.value);
-                if (selectedStaffId) setSelectedStaffId("");
+                if (selectedStaffId) {
+                  setSelectedStaffId("");
+                  setSelectedAvatar("");
+                }
               }}
               required
               placeholder="Ví dụ: Nguyễn Văn An"
@@ -309,7 +289,12 @@ export function AssignmentModal({
             </label>
           )}
 
-          <div className="flex items-center gap-2.5 pt-2">
+          <p className="rounded-xl bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+            Thay đổi sẽ được áp dụng tạm trên màn hình để dễ Hoàn tác / Khôi phục. Nhấn{" "}
+            <strong className="text-slate-700">Lưu thay đổi</strong> ở thanh trên để lưu chính thức.
+          </p>
+
+          <div className="flex items-center gap-2.5 pt-1">
             <button
               type="button"
               onClick={onClose}
@@ -319,14 +304,9 @@ export function AssignmentModal({
             </button>
             <button
               type="submit"
-              disabled={loading}
-              className="flex-1 rounded-2xl bg-blue-600 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99] disabled:opacity-60"
+              className="flex-1 rounded-2xl bg-blue-600 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99]"
             >
-              {loading
-                ? "Đang lưu..."
-                : mode === "add"
-                  ? "Thêm & tính lại giờ"
-                  : "Lưu thay đổi"}
+              {mode === "add" ? "Thêm & tính lại giờ" : "Áp dụng thay đổi"}
             </button>
           </div>
         </form>

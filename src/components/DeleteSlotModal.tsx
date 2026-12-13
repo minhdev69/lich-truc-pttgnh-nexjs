@@ -3,14 +3,18 @@
 import { useState } from "react";
 import { X, Sun, Moon, Trash2, Layers } from "lucide-react";
 import {
-  calculateShiftDurationPlan,
+  computeDurationsAfterDeletion,
   formatClockVietnamese,
   type ComputedSlot,
+  type SlotTimeStatus,
 } from "@/lib/shift-calculator";
 
 export interface DeleteSlotTarget {
+  date: string;
   daySlot?: ComputedSlot | null;
   nightSlot?: ComputedSlot | null;
+  daySlots: ComputedSlot[];
+  nightSlots: ComputedSlot[];
   dayPeopleCount: number;
   nightPeopleCount: number;
 }
@@ -23,13 +27,22 @@ interface DeleteSlotModalProps {
   onDeleteBoth: (daySlot: ComputedSlot, nightSlot: ComputedSlot) => Promise<void>;
 }
 
-function formatRemainingPreview(remaining: number): string {
-  if (remaining <= 0) return "Ca sẽ trống (0 người)";
-  const plan = calculateShiftDurationPlan(remaining);
-  if (plan.earlyCount === 0) {
-    return `Còn ${remaining} người → tất cả ${remaining} ca đều tròn ${plan.normalDurationLabel}`;
+function renderSlotStatusBadge(status: SlotTimeStatus) {
+  if (status === "active") {
+    return (
+      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+        Đang trực
+      </span>
+    );
   }
-  return `Còn ${remaining} người → ${plan.earlyCount} ca đầu ${plan.earlyDurationLabel}, ${remaining - plan.earlyCount} ca sau ${plan.normalDurationLabel}`;
+  if (status === "completed") {
+    return (
+      <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+        Đã trực xong
+      </span>
+    );
+  }
+  return null;
 }
 
 export function DeleteSlotModal({
@@ -41,11 +54,37 @@ export function DeleteSlotModal({
 }: DeleteSlotModalProps) {
   const [busy, setBusy] = useState<"day" | "night" | "both" | null>(null);
 
-  const { daySlot, nightSlot, dayPeopleCount, nightPeopleCount } = target;
+  const { date, daySlot, nightSlot, daySlots, nightSlots } = target;
   const hasBoth = Boolean(daySlot && nightSlot);
   const samePerson = Boolean(
     daySlot && nightSlot && daySlot.personName === nightSlot.personName
   );
+
+  const now = new Date();
+  const dayRecalc = daySlot
+    ? computeDurationsAfterDeletion(
+        date,
+        "day",
+        daySlots,
+        Math.max(
+          0,
+          daySlots.findIndex((s) => s._id === daySlot._id)
+        ),
+        now
+      )
+    : null;
+  const nightRecalc = nightSlot
+    ? computeDurationsAfterDeletion(
+        date,
+        "night",
+        nightSlots,
+        Math.max(
+          0,
+          nightSlots.findIndex((s) => s._id === nightSlot._id)
+        ),
+        now
+      )
+    : null;
 
   const titleName = samePerson
     ? daySlot!.personName
@@ -115,9 +154,12 @@ export function DeleteSlotModal({
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-amber-950">
-                    {busy === "day" ? "Đang xóa Ca Sáng..." : "Chỉ xóa Ca Sáng"}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-bold text-amber-950">
+                      {busy === "day" ? "Đang xóa Ca Sáng..." : "Chỉ xóa Ca Sáng"}
+                    </span>
+                    {dayRecalc && renderSlotStatusBadge(dayRecalc.deletedSlotStatus)}
+                  </div>
                   <span className="tabular-nums rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-bold text-amber-800">
                     {formatClockVietnamese(daySlot.startTime)} –{" "}
                     {formatClockVietnamese(daySlot.endTime)}
@@ -129,7 +171,7 @@ export function DeleteSlotModal({
                   </p>
                 )}
                 <p className="mt-1 text-[11px] text-amber-800/90">
-                  {formatRemainingPreview(dayPeopleCount - 1)}
+                  {dayRecalc?.summaryPreview}
                 </p>
               </div>
             </button>
@@ -149,11 +191,15 @@ export function DeleteSlotModal({
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-indigo-950">
-                    {busy === "night"
-                      ? "Đang xóa Ca Đêm..."
-                      : "Chỉ xóa Ca Đêm"}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-bold text-indigo-950">
+                      {busy === "night"
+                        ? "Đang xóa Ca Đêm..."
+                        : "Chỉ xóa Ca Đêm"}
+                    </span>
+                    {nightRecalc &&
+                      renderSlotStatusBadge(nightRecalc.deletedSlotStatus)}
+                  </div>
                   <span className="tabular-nums rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
                     {formatClockVietnamese(nightSlot.startTime)} –{" "}
                     {formatClockVietnamese(nightSlot.endTime)}
@@ -165,7 +211,7 @@ export function DeleteSlotModal({
                   </p>
                 )}
                 <p className="mt-1 text-[11px] text-indigo-800/90">
-                  {formatRemainingPreview(nightPeopleCount - 1)}
+                  {nightRecalc?.summaryPreview}
                 </p>
               </div>
             </button>
@@ -192,20 +238,27 @@ export function DeleteSlotModal({
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-red-800/90">
-                  Ca Sáng: {formatRemainingPreview(dayPeopleCount - 1)}
+                  Ca Sáng: {dayRecalc?.summaryPreview}
                   <br />
-                  Ca Đêm: {formatRemainingPreview(nightPeopleCount - 1)}
+                  Ca Đêm: {nightRecalc?.summaryPreview}
                 </p>
               </div>
             </button>
           )}
         </div>
 
+        <p className="mt-3 rounded-2xl bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+          Thao tác xóa chỉ tạm áp dụng trên màn hình (không tự lưu). Bạn có thể bấm{" "}
+          <strong className="text-slate-700">Hoàn tác</strong> /{" "}
+          <strong className="text-slate-700">Khôi phục</strong> nếu xóa nhầm, hoặc bấm{" "}
+          <strong className="text-slate-700">Lưu thay đổi</strong> để xác nhận.
+        </p>
+
         <button
           type="button"
           disabled={Boolean(busy)}
           onClick={onClose}
-          className="mt-4 w-full rounded-2xl border border-slate-200 bg-white py-2.5 text-xs font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+          className="mt-3 w-full rounded-2xl border border-slate-200 bg-white py-2.5 text-xs font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
         >
           Hủy
         </button>

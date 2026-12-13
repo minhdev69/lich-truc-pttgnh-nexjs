@@ -19,7 +19,9 @@ import {
   TrendingUp,
 } from "lucide-react";
 import {
+  formatClockVietnamese,
   formatDelta,
+  formatDuration,
   type ComputedShiftSummary,
   type ComputedSlot,
 } from "@/lib/shift-calculator";
@@ -180,6 +182,15 @@ export function ShiftCard({
                   />
                 );
               })}
+              {(shift.uncoveredMinutes ?? 0) > 0 && (
+                <div
+                  style={{
+                    width: `${((shift.uncoveredMinutes ?? 0) / shift.totalMinutes) * 100}%`,
+                  }}
+                  title={`Còn trống ${formatDuration(shift.uncoveredMinutes!)} cuối ca chưa có người trực`}
+                  className="h-full rounded-full bg-red-400/80"
+                />
+              )}
             </div>
             <div className="mt-1 flex justify-between tabular-nums text-[10px] font-medium text-white/75">
               <span>{isDay ? "06:00" : "18:00"}</span>
@@ -255,15 +266,7 @@ export function ShiftCard({
             <button
               type="button"
               disabled={actionLoading}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    `Xóa toàn bộ ${shift.peopleCount} người trực trong ${shift.label}?`
-                  )
-                ) {
-                  runShiftAction(onClearShift);
-                }
-              }}
+              onClick={() => runShiftAction(onClearShift)}
               className="ml-auto inline-flex items-center gap-1 rounded-xl px-2.5 py-2 text-xs font-medium text-red-600 transition hover:bg-red-50 disabled:opacity-60"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -455,6 +458,34 @@ export function ShiftCard({
             );
           })
         )}
+        {(shift.uncoveredMinutes ?? 0) > 0 &&
+          shift.slots.length > 0 &&
+          shift.uncoveredStartTime &&
+          shift.uncoveredEndTime && (
+            <div className="flex items-center justify-between gap-3 bg-red-50/80 px-4 py-3 text-xs font-semibold text-red-700">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-500" />
+                <span>
+                  Còn trống{" "}
+                  <strong>
+                    {formatClockVietnamese(shift.uncoveredStartTime)} –{" "}
+                    {formatClockVietnamese(shift.uncoveredEndTime)}
+                  </strong>{" "}
+                  ({formatDuration(shift.uncoveredMinutes!)}) chưa có người trực
+                  (không cộng vào ca đã/đang trực)
+                </span>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={onAddClick}
+                  className="shrink-0 rounded-xl bg-red-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-red-700"
+                >
+                  + Bổ sung
+                </button>
+              )}
+            </div>
+          )}
       </div>
     </section>
   );

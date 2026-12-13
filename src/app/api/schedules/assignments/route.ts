@@ -1,7 +1,11 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/auth";
-import { isValidDateString, type ShiftType } from "@/lib/shift-calculator";
+import {
+  computeDurationsAfterAddition,
+  isValidDateString,
+  type ShiftType,
+} from "@/lib/shift-calculator";
 import {
   buildComputedShiftFromDoc,
   ensureMaterializedDayEntry,
@@ -62,6 +66,16 @@ export async function POST(request: Request) {
     const targetList =
       shiftType === "day" ? entry.daySlots! : entry.nightSlots!;
 
+    // Tính kế hoạch chia giờ trước khi thêm: nếu ca đang diễn ra, giữ nguyên ca đã/đang trực
+    const currentShiftSummary = buildComputedShiftFromDoc(doc, date, shiftType);
+    const recalc = computeDurationsAfterAddition(
+      date,
+      shiftType,
+      currentShiftSummary.slots,
+      validItems.length,
+      new Date()
+    );
+
     for (const item of validItems) {
       targetList.push({
         id: crypto.randomUUID(),
@@ -90,6 +104,21 @@ export async function POST(request: Request) {
       }
     }
 
+    if (recalc.durations) {
+      targetList.forEach((slotItem, i) => {
+        const dur = recalc.durations![i];
+        if (typeof dur === "number" && dur > 0) {
+          slotItem.durationMinutes = dur;
+        } else {
+          delete slotItem.durationMinutes;
+        }
+      });
+    } else {
+      targetList.forEach((slotItem) => {
+        delete slotItem.durationMinutes;
+      });
+    }
+
     syncLegacyAssignmentsArray(entry);
     await saveScheduleDataDoc(doc, auth.admin.username);
 
@@ -98,6 +127,7 @@ export async function POST(request: Request) {
       {
         success: true,
         shift: summary,
+        recalc,
       },
       { status: 201 }
     );

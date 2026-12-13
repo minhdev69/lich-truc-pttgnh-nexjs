@@ -6,6 +6,7 @@ import {
   formatDateDDMMYYYY,
   getMondayOfWeek,
   isValidDateString,
+  SHIFT_TOTAL_MINUTES,
   type ShiftType,
 } from "@/lib/shift-calculator";
 import {
@@ -16,6 +17,7 @@ import {
   isStaffAbsentInDoc,
   saveScheduleDataDoc,
   syncLegacyAssignmentsArray,
+  type SlotItemStored,
 } from "@/lib/app-config-store";
 
 export async function POST(request: Request) {
@@ -26,6 +28,117 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const action = String(body.action || "");
     const doc = await getScheduleDataDoc();
+
+    if (action === "save_day") {
+      const date = String(body.date || "").trim();
+      if (!isValidDateString(date)) {
+        return NextResponse.json(
+          { error: "Ngày trực không hợp lệ (YYYY-MM-DD)." },
+          { status: 400 }
+        );
+      }
+
+      if (!Array.isArray(body.daySlots) || !Array.isArray(body.nightSlots)) {
+        return NextResponse.json(
+          { error: "Dữ liệu danh sách Ca Sáng / Ca Đêm không hợp lệ." },
+          { status: 400 }
+        );
+      }
+
+      const staffMeta = doc.staffMeta ?? {};
+
+      const sanitizeSlots = (rawList: unknown[]): SlotItemStored[] => {
+        const cleaned = rawList
+          .map((item) => {
+            const obj = (item ?? {}) as Record<string, unknown>;
+            const personName = String(obj.personName ?? "").trim();
+            if (!personName) return null;
+            const meta = staffMeta[personName];
+            const rawId = String(obj.id ?? obj._id ?? "").trim();
+            const id =
+              rawId && !rawId.startsWith("slot_") ? rawId : crypto.randomUUID();
+            const phone = String(obj.phone ?? "").trim() || meta?.phone || "";
+            const role = String(obj.role ?? "").trim() || meta?.role || "Trực ca";
+            const note = String(obj.note ?? "").trim();
+            const avatar = String(obj.avatar ?? "").trim() || meta?.avatar || "";
+            const rawDur =
+              typeof obj.durationMinutes === "number" &&
+              Number.isFinite(obj.durationMinutes) &&
+              obj.durationMinutes > 0
+                ? Math.round(obj.durationMinutes)
+                : undefined;
+
+            return {
+              id,
+              personName,
+              phone,
+              role,
+              note,
+              avatar,
+              ...(rawDur ? { durationMinutes: rawDur } : {}),
+            } as SlotItemStored;
+          })
+          .filter((x): x is SlotItemStored => x !== null);
+
+        // Chỉ giữ durationMinutes tùy chỉnh nếu tất cả slot đều có và tổng <= 720 phút
+        const allHaveDur =
+          cleaned.length > 0 &&
+          cleaned.every(
+            (s) => typeof s.durationMinutes === "number" && s.durationMinutes > 0
+          );
+        const sumDur = allHaveDur
+          ? cleaned.reduce((acc, s) => acc + (s.durationMinutes || 0), 0)
+          : 0;
+        if (!allHaveDur || sumDur <= 0 || sumDur > SHIFT_TOTAL_MINUTES) {
+          cleaned.forEach((s) => {
+            delete s.durationMinutes;
+          });
+        }
+        return cleaned;
+      };
+
+      const entry = ensureMaterializedDayEntry(doc, date);
+      entry.daySlots = sanitizeSlots(body.daySlots);
+      entry.nightSlots = sanitizeSlots(body.nightSlots);
+
+      // Lưu các nhân sự mới (nếu người dùng tick "Lưu vào danh bạ nhân sự")
+      const newStaffInput = Array.isArray(body.newStaff) ? body.newStaff : [];
+      for (const item of newStaffInput) {
+        const obj = (item ?? {}) as Record<string, unknown>;
+        const personName = String(obj.personName ?? "").trim();
+        if (!personName) continue;
+        const phone = String(obj.phone ?? "").trim();
+        const role = String(obj.role ?? "").trim();
+
+        if (!doc.staff.includes(personName)) {
+          doc.staff.push(personName);
+          if (doc.savedSchedule && Array.isArray(doc.savedSchedule.staff)) {
+            if (!doc.savedSchedule.staff.includes(personName)) {
+              doc.savedSchedule.staff.push(personName);
+            }
+          }
+        }
+        if (phone || role) {
+          doc.staffMeta = doc.staffMeta ?? {};
+          doc.staffMeta[personName] = {
+            ...(doc.staffMeta[personName] ?? {}),
+            ...(phone ? { phone } : {}),
+            ...(role ? { role } : {}),
+          };
+        }
+      }
+
+      syncLegacyAssignmentsArray(entry);
+      await saveScheduleDataDoc(doc, auth.admin.username);
+
+      return NextResponse.json({
+        success: true,
+        date,
+        day: buildComputedShiftFromDoc(doc, date, "day"),
+        night: buildComputedShiftFromDoc(doc, date, "night"),
+        message: `Đã lưu lịch trực ngày ${formatDateDDMMYYYY(date)} thành công.`,
+      });
+    }
 
     if (action === "copy_from_date") {
       const sourceDate = String(body.sourceDate || "");

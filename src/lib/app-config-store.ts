@@ -15,6 +15,7 @@ export interface SlotItemStored {
   role?: string;
   note?: string;
   avatar?: string;
+  durationMinutes?: number;
 }
 
 export interface StaffMetaStored {
@@ -326,6 +327,10 @@ export function extractSlotsForDate(
     if (Array.isArray(customSlots)) {
       return customSlots.map((s) => {
         const meta = staffMeta[s.personName];
+        const hasValidDuration =
+          typeof s.durationMinutes === "number" &&
+          Number.isFinite(s.durationMinutes) &&
+          s.durationMinutes > 0;
         return {
           id: s.id || crypto.randomUUID(),
           personName: s.personName,
@@ -336,6 +341,9 @@ export function extractSlotsForDate(
             "Trực ca",
           note: s.note ?? "",
           avatar: s.avatar || meta?.avatar || "",
+          ...(hasValidDuration
+            ? { durationMinutes: Math.round(s.durationMinutes!) }
+            : {}),
         };
       });
     }
@@ -368,6 +376,9 @@ export function buildComputedShiftFromDoc(
     note: s.note || "",
     avatar: s.avatar || "",
     order: idx,
+    ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
+      ? { durationMinutes: s.durationMinutes }
+      : {}),
   }));
 
   return computeShiftSlots(date, shiftType, raw, {
