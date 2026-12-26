@@ -1,14 +1,34 @@
 "use client";
 
-import { useState } from "react";
-import { X, UserPlus, Pencil, Clock, Users } from "lucide-react";
+import { useMemo, useState } from "react";
+import { X, UserPlus, Pencil, Clock, Users, RotateCcw } from "lucide-react";
 import {
   calculateShiftDurationPlan,
   computeDurationsAfterAddition,
+  computeManualTimeEdit,
+  computeShiftSlots,
+  formatClock,
+  formatClockVietnamese,
+  formatDuration,
+  parseCustomTimeRange,
+  parseShiftClockToAbsoluteMinute,
   type ComputedSlot,
+  type ManualTimeAdjustMode,
+  type RawAssignment,
   type ShiftType,
 } from "@/lib/shift-calculator";
 import type { StaffMember } from "@/components/types";
+
+export type ManualTimeDraftAction =
+  | {
+      resetToAuto: true;
+    }
+  | {
+      resetToAuto?: false;
+      startTime: string;
+      endTime: string;
+      adjustMode: ManualTimeAdjustMode;
+    };
 
 export interface AssignmentDraftPayload {
   personName: string;
@@ -18,6 +38,7 @@ export interface AssignmentDraftPayload {
   staffId?: string;
   avatar?: string;
   saveToStaff?: boolean;
+  manualTime?: ManualTimeDraftAction;
 }
 
 interface AssignmentModalProps {
@@ -26,6 +47,7 @@ interface AssignmentModalProps {
   shiftType: ShiftType;
   currentPeopleCount: number;
   currentSlots?: ComputedSlot[];
+  currentRawAssignments?: RawAssignment[];
   staffList: StaffMember[];
   editingSlot?: ComputedSlot | null;
   onClose: () => void;
@@ -38,6 +60,7 @@ export function AssignmentModal({
   shiftType,
   currentPeopleCount,
   currentSlots = [],
+  currentRawAssignments,
   staffList,
   editingSlot,
   onClose,
@@ -56,7 +79,120 @@ export function AssignmentModal({
     editingSlot?.avatar || ""
   );
   const [saveToStaff, setSaveToStaff] = useState(true);
+  const [startTime, setStartTime] = useState(editingSlot?.startTime || "");
+  const [endTime, setEndTime] = useState(editingSlot?.endTime || "");
+  const [adjustMode, setAdjustMode] = useState<ManualTimeAdjustMode>("single");
+  const [resetManualToAuto, setResetManualToAuto] = useState(false);
   const [error, setError] = useState("");
+
+  const baseRawAssignments = useMemo<RawAssignment[]>(() => {
+    if (currentRawAssignments && currentRawAssignments.length > 0) {
+      return currentRawAssignments;
+    }
+    return currentSlots.map((slot, idx) => ({
+      _id: slot._id,
+      staffId: slot.staffId,
+      personName: slot.personName,
+      phone: slot.phone || "",
+      role: slot.role || "Trực ca",
+      note: slot.note || "",
+      avatar: slot.avatar || "",
+      order: idx,
+      ...(slot.isManualTime && slot.customStartTime && slot.customEndTime
+        ? {
+            customStartTime: slot.customStartTime,
+            customEndTime: slot.customEndTime,
+          }
+        : {}),
+    }));
+  }, [currentRawAssignments, currentSlots]);
+
+  const autoSlotAfterReset = useMemo<ComputedSlot | null>(() => {
+    if (mode !== "edit" || !editingSlot) return null;
+    const stripped = baseRawAssignments.map((item) => {
+      if (item._id !== editingSlot._id) return item;
+      const copy = { ...item };
+      delete copy.customStartTime;
+      delete copy.customEndTime;
+      return copy;
+    });
+    const computed = computeShiftSlots(date, shiftType, stripped);
+    return computed.slots.find((s) => s._id === editingSlot._id) || null;
+  }, [mode, editingSlot, baseRawAssignments, date, shiftType]);
+
+  const timeChanged =
+    mode === "edit" &&
+    Boolean(editingSlot) &&
+    !resetManualToAuto &&
+    (startTime !== editingSlot!.startTime || endTime !== editingSlot!.endTime);
+
+  const parsedCurrentRange = useMemo(
+    () =>
+      mode === "edit" ? parseCustomTimeRange(shiftType, startTime, endTime) : null,
+    [mode, shiftType, startTime, endTime]
+  );
+
+  const manualTimePreview = useMemo(() => {
+    if (mode !== "edit" || !editingSlot) return null;
+    return computeManualTimeEdit(
+      date,
+      shiftType,
+      baseRawAssignments,
+      editingSlot._id,
+      startTime,
+      endTime,
+      adjustMode
+    );
+  }, [mode, editingSlot, date, shiftType, baseRawAssignments, startTime, endTime, adjustMode]);
+
+  const effectiveAdjustMode: ManualTimeAdjustMode =
+    adjustMode === "neighbors" && manualTimePreview?.canAdjustNeighbors
+      ? "neighbors"
+      : adjustMode === "redistribute_after" &&
+          manualTimePreview?.canRedistributeAfter
+        ? "redistribute_after"
+        : "single";
+
+  const handleQuickAdjustEnd = (deltaMinutes: number) => {
+    const startAbs = parseShiftClockToAbsoluteMinute(shiftType, startTime);
+    const endAbs = parseShiftClockToAbsoluteMinute(shiftType, endTime);
+    if (startAbs === null || endAbs === null) return;
+    const maxAbs = shiftType === "night" ? 2159 : 1439;
+    const nextEnd = Math.min(
+      maxAbs,
+      Math.max(startAbs + 15, endAbs + deltaMinutes)
+    );
+    setEndTime(formatClock(nextEnd).time);
+    setResetManualToAuto(false);
+    setError("");
+  };
+
+  const handleSetDurationPreset = (durationMinutes: number) => {
+    const startAbs = parseShiftClockToAbsoluteMinute(shiftType, startTime);
+    if (startAbs === null) return;
+    const maxAbs = shiftType === "night" ? 2159 : 1439;
+    const nextEnd = Math.min(maxAbs, startAbs + durationMinutes);
+    if (nextEnd <= startAbs) return;
+    setEndTime(formatClock(nextEnd).time);
+    setResetManualToAuto(false);
+    setError("");
+  };
+
+  const handleResetTimeInputs = () => {
+    if (!editingSlot) return;
+    if (editingSlot.isManualTime && autoSlotAfterReset) {
+      setStartTime(autoSlotAfterReset.startTime);
+      setEndTime(autoSlotAfterReset.endTime);
+      setResetManualToAuto(true);
+      setAdjustMode("single");
+    } else {
+      setStartTime(editingSlot.startTime);
+      setEndTime(editingSlot.endTime);
+      setResetManualToAuto(false);
+      setAdjustMode("single");
+    }
+    setError("");
+  };
 
   const nextCount = mode === "add" ? currentPeopleCount + 1 : currentPeopleCount;
   const currentPlan = calculateShiftDurationPlan(currentPeopleCount);
@@ -90,6 +226,26 @@ export function AssignmentModal({
       return;
     }
 
+    let manualTime: ManualTimeDraftAction | undefined;
+    if (mode === "edit" && editingSlot) {
+      if (resetManualToAuto) {
+        manualTime = { resetToAuto: true };
+      } else if (timeChanged) {
+        if (!manualTimePreview?.valid) {
+          setError(
+            manualTimePreview?.error ||
+              "Khung giờ trực không hợp lệ (giờ kết thúc phải sau giờ bắt đầu)."
+          );
+          return;
+        }
+        manualTime = {
+          startTime,
+          endTime,
+          adjustMode: effectiveAdjustMode,
+        };
+      }
+    }
+
     onSubmitDraft({
       personName: trimmedName,
       phone: phone.trim(),
@@ -98,6 +254,7 @@ export function AssignmentModal({
       staffId: selectedStaffId || undefined,
       avatar: selectedAvatar || undefined,
       saveToStaff: mode === "add" && !selectedStaffId && saveToStaff,
+      manualTime,
     });
     onClose();
   };
@@ -128,7 +285,7 @@ export function AssignmentModal({
               <h3 className="text-base font-bold text-slate-900">
                 {mode === "add"
                   ? `Thêm người trực • ${shiftType === "day" ? "Ca Sáng" : "Ca Đêm"}`
-                  : "Chỉnh sửa người phân công trực"}
+                  : `Chỉnh sửa • ${shiftType === "day" ? "Ca Sáng" : "Ca Đêm"}`}
               </h3>
               <p className="text-xs text-slate-500">
                 {shiftType === "day"
@@ -232,6 +389,237 @@ export function AssignmentModal({
               className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 outline-none focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100"
             />
           </div>
+
+          {/* Sửa giờ trực bằng tay (chỉ hiển thị ở chức năng chỉnh sửa) */}
+          {mode === "edit" && editingSlot && (
+            <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <Clock className="h-3.5 w-3.5 text-blue-600" />
+                  <span>Sửa giờ trực bằng tay</span>
+                  {(timeChanged || (editingSlot.isManualTime && !resetManualToAuto)) ? (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-700">
+                      Thủ công
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                      Tự động
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {parsedCurrentRange ? (
+                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 tabular-nums text-[11px] font-bold text-emerald-800">
+                      {formatDuration(parsedCurrentRange.durationMinutes)}
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-bold text-red-700">
+                      Giờ không hợp lệ
+                    </span>
+                  )}
+
+                  {(timeChanged || (editingSlot.isManualTime && !resetManualToAuto)) && (
+                    <button
+                      type="button"
+                      onClick={handleResetTimeInputs}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+                      title={
+                        editingSlot.isManualTime
+                          ? "Bỏ giờ thủ công và quay lại giờ tự động"
+                          : "Khôi phục lại giờ ban đầu"
+                      }
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {editingSlot.isManualTime ? "Về tự động" : "Đặt lại"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                    <span>Giờ bắt đầu</span>
+                    {shiftType === "night" && parsedCurrentRange?.startIsNextDay && (
+                      <span className="rounded bg-indigo-100 px-1 text-[10px] font-bold text-indigo-700">
+                        +1 hôm sau
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="time"
+                    value={startTime}
+                    onChange={(e) => {
+                      setStartTime(e.target.value);
+                      setResetManualToAuto(false);
+                      setError("");
+                    }}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 tabular-nums text-sm font-bold text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                    <span>Giờ kết thúc</span>
+                    {shiftType === "night" && parsedCurrentRange?.endIsNextDay && (
+                      <span className="rounded bg-indigo-100 px-1 text-[10px] font-bold text-indigo-700">
+                        +1 hôm sau
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="time"
+                    value={endTime}
+                    onChange={(e) => {
+                      setEndTime(e.target.value);
+                      setResetManualToAuto(false);
+                      setError("");
+                    }}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 tabular-nums text-sm font-bold text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  />
+                </div>
+              </div>
+
+              {/* Nút tăng/giảm nhanh thời lượng */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Nhanh:
+                </span>
+                {([-30, -15, 15, 30] as const).map((delta) => (
+                  <button
+                    key={delta}
+                    type="button"
+                    onClick={() => handleQuickAdjustEnd(delta)}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 tabular-nums text-[11px] font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+                  >
+                    {delta > 0 ? `+${delta}p` : `${delta}p`}
+                  </button>
+                ))}
+                <span className="mx-0.5 text-slate-300">|</span>
+                {([
+                  { label: "1h", minutes: 60 },
+                  { label: "1h30", minutes: 90 },
+                  { label: "2h", minutes: 120 },
+                ] as const).map((preset) => (
+                  <button
+                    key={preset.minutes}
+                    type="button"
+                    onClick={() => handleSetDurationPreset(preset.minutes)}
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 tabular-nums text-[11px] font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              {!parsedCurrentRange && (
+                <p className="text-xs font-medium text-red-600">
+                  Giờ kết thúc phải sau giờ bắt đầu
+                  {shiftType === "night"
+                    ? " (Ca Đêm tính từ 12:00 hôm nay qua 11:59 hôm sau)."
+                    : "."}
+                </p>
+              )}
+
+              {resetManualToAuto && autoSlotAfterReset && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800">
+                  Sẽ bỏ giờ thủ công và trở về khung giờ tự động:{" "}
+                  <strong className="tabular-nums">
+                    {formatClockVietnamese(autoSlotAfterReset.startTime)} –{" "}
+                    {formatClockVietnamese(autoSlotAfterReset.endTime)}
+                  </strong>{" "}
+                  ({autoSlotAfterReset.durationLabel}).
+                </div>
+              )}
+
+              {/* Chọn cách áp dụng khi đã thay đổi giờ */}
+              {timeChanged && parsedCurrentRange && manualTimePreview && (
+                <div className="space-y-2 border-t border-slate-200/80 pt-2.5">
+                  <p className="text-[11px] font-semibold text-slate-600">
+                    Cách áp dụng giờ mới:
+                  </p>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={() => setAdjustMode("single")}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                        effectiveAdjustMode === "single"
+                          ? "border-blue-500 bg-blue-50 text-blue-900 ring-1 ring-blue-200"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">Chỉ sửa ca này</div>
+                      <div className="mt-0.5 text-[10px] text-slate-500">
+                        Giữ nguyên giờ người khác
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!manualTimePreview.canAdjustNeighbors}
+                      onClick={() => setAdjustMode("neighbors")}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        effectiveAdjustMode === "neighbors"
+                          ? "border-blue-500 bg-blue-50 text-blue-900 ring-1 ring-blue-200"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">Nối ca liền kề</div>
+                      <div className="mt-0.5 text-[10px] text-slate-500">
+                        Tự nối ca trước/sau
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!manualTimePreview.canRedistributeAfter}
+                      onClick={() => setAdjustMode("redistribute_after")}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        effectiveAdjustMode === "redistribute_after"
+                          ? "border-blue-500 bg-blue-50 text-blue-900 ring-1 ring-blue-200"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">Chia lại ca sau</div>
+                      <div className="mt-0.5 text-[10px] text-slate-500">
+                        Chia đều giờ còn lại
+                      </div>
+                    </button>
+                  </div>
+
+                  {manualTimePreview.affectedSlots.length > 0 && (
+                    <div className="rounded-xl border border-blue-200/80 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-900">
+                      <div className="mb-1 font-bold">
+                        Xem trước các ca sẽ tự điều chỉnh ({manualTimePreview.affectedSlots.length}):
+                      </div>
+                      <ul className="max-h-24 space-y-0.5 overflow-y-auto tabular-nums">
+                        {manualTimePreview.affectedSlots.map((aff) => (
+                          <li key={aff.index} className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium">
+                              #{aff.index + 1} {aff.personName}
+                            </span>
+                            <span className="shrink-0">
+                              <span className="text-slate-400 line-through">
+                                {formatClockVietnamese(aff.oldStartTime)}–
+                                {formatClockVietnamese(aff.oldEndTime)}
+                              </span>{" "}
+                              →{" "}
+                              <strong>
+                                {formatClockVietnamese(aff.newStartTime)}–
+                                {formatClockVietnamese(aff.newEndTime)}
+                              </strong>{" "}
+                              ({formatDuration(aff.newDurationMinutes)})
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>

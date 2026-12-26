@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   TrendingDown,
   TrendingUp,
+  RotateCcw,
 } from "lucide-react";
 import {
   formatClockVietnamese,
@@ -39,6 +40,7 @@ interface ShiftCardProps {
   onQuickFill: () => Promise<void>;
   onCopyYesterday: () => Promise<void>;
   onClearShift: () => Promise<void>;
+  onResetShiftTimes?: () => Promise<void>;
 }
 
 const TIMELINE_PALETTE_DAY = [
@@ -83,6 +85,7 @@ export function ShiftCard({
   onQuickFill,
   onCopyYesterday,
   onClearShift,
+  onResetShiftTimes,
 }: ShiftCardProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -168,7 +171,12 @@ export function ShiftCard({
             <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-black/20 p-0.5 gap-0.5">
               {shift.slots.map((slot, idx) => {
                 const isLive = activeSlotId === slot._id;
-                const widthPct = (slot.durationMinutes / shift.totalMinutes) * 100;
+                const totalSlotDur = shift.slots.reduce(
+                  (sum, s) => sum + s.durationMinutes,
+                  0
+                );
+                const timelineBase = Math.max(shift.totalMinutes, totalSlotDur);
+                const widthPct = (slot.durationMinutes / timelineBase) * 100;
                 return (
                   <div
                     key={slot._id}
@@ -262,6 +270,20 @@ export function ShiftCard({
             Chép hôm qua
           </button>
 
+          {onResetShiftTimes &&
+            (shift.hasCustomDurations || shift.hasManualTimes) && (
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => runShiftAction(onResetShiftTimes)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 transition hover:bg-blue-100 disabled:opacity-60"
+                title="Đặt lại khung giờ ca này về chế độ tự động chia chuẩn"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Giờ tự động
+              </button>
+            )}
+
           {shift.peopleCount > 0 && (
             <button
               type="button"
@@ -334,7 +356,7 @@ export function ShiftCard({
                         </sup>
                       )}
                     </div>
-                    <div className="mt-1 flex items-center justify-center gap-1">
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1">
                       <span
                         className={`rounded-full px-1.5 py-0.5 tabular-nums text-[10px] font-bold ${
                           slot.isEarlySlot
@@ -348,12 +370,20 @@ export function ShiftCard({
                       >
                         {slot.durationLabel}
                       </span>
-                      {slot.isEarlySlot && (
+                      {slot.isEarlySlot && !slot.isManualTime && (
                         <span
                           title="Ca đầu khung 6h–9h (ít hơn 30 phút)"
                           className="rounded-full bg-amber-50 px-1 py-0.5 text-[9px] font-bold text-amber-700 ring-1 ring-amber-200"
                         >
                           -30p
+                        </span>
+                      )}
+                      {slot.isManualTime && (
+                        <span
+                          title="Giờ trực đã được chỉnh thủ công"
+                          className="rounded-full bg-blue-100 px-1.5 py-0.5 text-[9px] font-bold text-blue-700"
+                        >
+                          Thủ công
                         </span>
                       )}
                     </div>
@@ -438,7 +468,7 @@ export function ShiftCard({
                       type="button"
                       disabled={isSlotBusy}
                       onClick={() => onEditClick(slot)}
-                      title="Chỉnh sửa"
+                      title="Chỉnh sửa thông tin & giờ trực bằng tay"
                       className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-blue-600 transition hover:bg-blue-50 disabled:opacity-40"
                     >
                       <Pencil className="h-3.5 w-3.5" />

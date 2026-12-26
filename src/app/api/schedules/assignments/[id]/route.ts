@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/auth";
 import {
   computeDurationsAfterDeletion,
+  parseCustomTimeRange,
   type ShiftType,
 } from "@/lib/shift-calculator";
 import {
@@ -105,12 +106,43 @@ export async function PATCH(request: Request, context: RouteContext) {
     if (typeof body.note === "string") {
       target.note = body.note.trim();
     }
+    if (body.customStartTime === null || body.customEndTime === null) {
+      delete target.customStartTime;
+      delete target.customEndTime;
+    } else if (
+      typeof body.customStartTime === "string" ||
+      typeof body.customEndTime === "string"
+    ) {
+      const parsedRange = parseCustomTimeRange(
+        shiftType,
+        typeof body.customStartTime === "string" ? body.customStartTime : "",
+        typeof body.customEndTime === "string" ? body.customEndTime : ""
+      );
+      if (!parsedRange) {
+        return NextResponse.json(
+          { error: "Khung giờ trực tùy chỉnh không hợp lệ (giờ kết thúc phải sau giờ bắt đầu)." },
+          { status: 400 }
+        );
+      }
+      target.customStartTime = parsedRange.startTime;
+      target.customEndTime = parsedRange.endTime;
+    }
 
     const hasCustomDurations = list.some(
       (s) => typeof s.durationMinutes === "number" && s.durationMinutes > 0
     );
     const prevDurationsByPosition = hasCustomDurations
       ? list.map((s) => s.durationMinutes)
+      : null;
+    const hasCustomTimes = list.some(
+      (s) => Boolean(s.customStartTime && s.customEndTime)
+    );
+    const prevCustomTimesByPosition = hasCustomTimes
+      ? list.map((s) =>
+          s.customStartTime && s.customEndTime
+            ? { start: s.customStartTime, end: s.customEndTime }
+            : null
+        )
       : null;
 
     if (body.move === "up" && index > 0) {
@@ -138,6 +170,18 @@ export async function PATCH(request: Request, context: RouteContext) {
           slotItem.durationMinutes = dur;
         } else {
           delete slotItem.durationMinutes;
+        }
+      });
+    }
+    if (prevCustomTimesByPosition) {
+      list.forEach((slotItem, idx) => {
+        const custom = prevCustomTimesByPosition[idx];
+        if (custom) {
+          slotItem.customStartTime = custom.start;
+          slotItem.customEndTime = custom.end;
+        } else {
+          delete slotItem.customStartTime;
+          delete slotItem.customEndTime;
         }
       });
     }

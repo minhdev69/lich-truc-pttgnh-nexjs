@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import { connectDB } from "@/lib/mongodb";
 import {
   computeShiftSlots,
+  isValidClockTime,
   type ComputedShiftSummary,
   type RawAssignment,
   type ShiftType,
@@ -16,6 +17,8 @@ export interface SlotItemStored {
   note?: string;
   avatar?: string;
   durationMinutes?: number;
+  customStartTime?: string;
+  customEndTime?: string;
 }
 
 export interface StaffMetaStored {
@@ -331,6 +334,8 @@ export function extractSlotsForDate(
           typeof s.durationMinutes === "number" &&
           Number.isFinite(s.durationMinutes) &&
           s.durationMinutes > 0;
+        const hasValidCustomTimes =
+          isValidClockTime(s.customStartTime) && isValidClockTime(s.customEndTime);
         return {
           id: s.id || crypto.randomUUID(),
           personName: s.personName,
@@ -343,6 +348,12 @@ export function extractSlotsForDate(
           avatar: s.avatar || meta?.avatar || "",
           ...(hasValidDuration
             ? { durationMinutes: Math.round(s.durationMinutes!) }
+            : {}),
+          ...(hasValidCustomTimes
+            ? {
+                customStartTime: s.customStartTime!.trim(),
+                customEndTime: s.customEndTime!.trim(),
+              }
             : {}),
         };
       });
@@ -378,6 +389,12 @@ export function buildComputedShiftFromDoc(
     order: idx,
     ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
       ? { durationMinutes: s.durationMinutes }
+      : {}),
+    ...(isValidClockTime(s.customStartTime) && isValidClockTime(s.customEndTime)
+      ? {
+          customStartTime: s.customStartTime.trim(),
+          customEndTime: s.customEndTime.trim(),
+        }
       : {}),
   }));
 

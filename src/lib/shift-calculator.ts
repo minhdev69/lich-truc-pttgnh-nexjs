@@ -53,6 +53,8 @@ export interface RawAssignment {
   avatar?: string;
   order: number;
   durationMinutes?: number; // Thời lượng cố định (phút) khi giữ nguyên ca đã/đang trực lúc có người vắng đột xuất
+  customStartTime?: string; // Giờ bắt đầu chỉnh thủ công "HH:mm"
+  customEndTime?: string; // Giờ kết thúc chỉnh thủ công "HH:mm"
 }
 
 export interface ComputedSlot extends RawAssignment {
@@ -66,6 +68,7 @@ export interface ComputedSlot extends RawAssignment {
   durationMinutes: number;
   durationLabel: string; // "1h00", "1h30", "1h11", "1h41"
   isEarlySlot: boolean; // true cho các ca đầu (khung 6h-9h Sáng & Tối, ít hơn 30 phút)
+  isManualTime?: boolean; // true nếu khung giờ được admin chỉnh thủ công
   deltaFromStandard: number; // so với chuẩn (60p cho ca đầu, 90p cho ca sau)
 }
 
@@ -97,6 +100,7 @@ export interface ComputedShiftSummary {
   statusMessage: string;
   slots: ComputedSlot[];
   hasCustomDurations?: boolean;
+  hasManualTimes?: boolean;
   coveredMinutes?: number;
   uncoveredMinutes?: number;
   uncoveredStartTime?: string;
@@ -159,6 +163,72 @@ export function formatClock(totalMinutesFromMidnight: number): {
 
 export function formatClockVietnamese(timeHHMM: string): string {
   return timeHHMM.replace(":", "h");
+}
+
+export function isValidClockTime(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  return /^([01]\d|2[0-3]):([0-5]\d)$/.test(value.trim());
+}
+
+/**
+ * Quy đổi chuỗi giờ "HH:mm" thành số phút tuyệt đối tính từ 00:00 của ngày ca trực:
+ * - Ca Sáng (06:00–18:00): 00:00..23:59 cùng ngày (0..1439)
+ * - Ca Đêm (18:00–06:00 +1): 12:00..23:59 là cùng ngày (720..1439), 00:00..11:59 là hôm sau (1440..2159)
+ */
+export function parseShiftClockToAbsoluteMinute(
+  shiftType: ShiftType,
+  timeHHMM: string
+): number | null {
+  if (!isValidClockTime(timeHHMM)) return null;
+  const [hStr, mStr] = timeHHMM.trim().split(":");
+  const minuteOfDay = Number(hStr) * 60 + Number(mStr);
+  if (shiftType === "night") {
+    return minuteOfDay < 12 * 60 ? 1440 + minuteOfDay : minuteOfDay;
+  }
+  return minuteOfDay;
+}
+
+export interface ParsedCustomTimeRange {
+  startMinuteAbsolute: number;
+  endMinuteAbsolute: number;
+  durationMinutes: number;
+  startTime: string;
+  endTime: string;
+  startIsNextDay: boolean;
+  endIsNextDay: boolean;
+}
+
+export function parseCustomTimeRange(
+  shiftType: ShiftType,
+  startTime?: string | null,
+  endTime?: string | null
+): ParsedCustomTimeRange | null {
+  if (!isValidClockTime(startTime) || !isValidClockTime(endTime)) return null;
+  const startTrimmed = startTime.trim();
+  const endTrimmed = endTime.trim();
+  const startAbs = parseShiftClockToAbsoluteMinute(shiftType, startTrimmed);
+  let endAbs = parseShiftClockToAbsoluteMinute(shiftType, endTrimmed);
+  if (startAbs === null || endAbs === null) return null;
+
+  if (shiftType === "day" && endTrimmed === "00:00" && startAbs > 0) {
+    endAbs = 1440;
+  }
+
+  const durationMinutes = endAbs - startAbs;
+  if (durationMinutes <= 0 || durationMinutes > 24 * 60) return null;
+
+  const startClock = formatClock(startAbs);
+  const endClock = formatClock(endAbs);
+
+  return {
+    startMinuteAbsolute: startAbs,
+    endMinuteAbsolute: endAbs,
+    durationMinutes,
+    startTime: startClock.time,
+    endTime: endClock.time,
+    startIsNextDay: startClock.isNextDay,
+    endIsNextDay: endClock.isNextDay,
+  };
 }
 
 export function formatDuration(minutes: number): string {
@@ -405,18 +475,38 @@ export function computeShiftSlots(
   const slots: ComputedSlot[] = sorted.map((item, idx) => {
     const startRel = Math.round(boundaries[idx]);
     const endRel = Math.round(boundaries[idx + 1]);
-    const durationMinutes = endRel - startRel;
-    const startAbs = config.startMinuteOfDay + startRel;
-    const endAbs = config.startMinuteOfDay + endRel;
-    const isEarlySlot = useCustomDurations
-      ? startRel < EARLY_WINDOW_MINUTES && durationMinutes < STANDARD_SLOT_MINUTES
-      : idx < plan.earlyCount;
+    const manualRange = parseCustomTimeRange(
+      shiftType,
+      item.customStartTime,
+      item.customEndTime
+    );
 
-    const startClock = formatClock(startAbs);
-    const endClock = formatClock(endAbs);
+    const startAbs = manualRange
+      ? manualRange.startMinuteAbsolute
+      : config.startMinuteOfDay + startRel;
+    const endAbs = manualRange
+      ? manualRange.endMinuteAbsolute
+      : config.startMinuteOfDay + endRel;
+    const durationMinutes = endAbs - startAbs;
+    const effectiveStartRel = startAbs - config.startMinuteOfDay;
+    const isManualTime = Boolean(manualRange);
+
+    const isEarlySlot =
+      useCustomDurations || isManualTime
+        ? effectiveStartRel >= 0 &&
+          effectiveStartRel < EARLY_WINDOW_MINUTES &&
+          durationMinutes < STANDARD_SLOT_MINUTES
+        : idx < plan.earlyCount;
+
+    const startClock = manualRange
+      ? { time: manualRange.startTime, isNextDay: manualRange.startIsNextDay }
+      : formatClock(startAbs);
+    const endClock = manualRange
+      ? { time: manualRange.endTime, isNextDay: manualRange.endIsNextDay }
+      : formatClock(endAbs);
 
     const standardTarget =
-      startRel < EARLY_WINDOW_MINUTES
+      effectiveStartRel >= 0 && effectiveStartRel < EARLY_WINDOW_MINUTES
         ? STANDARD_EARLY_SLOT_MINUTES
         : STANDARD_SLOT_MINUTES;
 
@@ -432,9 +522,13 @@ export function computeShiftSlots(
       durationMinutes,
       durationLabel: formatDuration(durationMinutes),
       isEarlySlot,
+      isManualTime,
       deltaFromStandard: durationMinutes - standardTarget,
     };
   });
+
+  const hasManualTimes = slots.some((s) => s.isManualTime);
+  const manualTimeCount = slots.filter((s) => s.isManualTime).length;
 
   const coveredMinutes =
     count === 0
@@ -443,7 +537,11 @@ export function computeShiftSlots(
         ? storedTotalMinutes
         : config.totalMinutes;
   const uncoveredMinutes =
-    count === 0 ? config.totalMinutes : Math.max(0, config.totalMinutes - coveredMinutes);
+    count === 0
+      ? config.totalMinutes
+      : useCustomDurations && !hasManualTimes
+        ? Math.max(0, config.totalMinutes - coveredMinutes)
+        : 0;
   const uncoveredStartClock =
     uncoveredMinutes > 0 && count > 0
       ? formatClock(config.startMinuteOfDay + coveredMinutes)
@@ -453,12 +551,13 @@ export function computeShiftSlots(
       ? formatClock(config.startMinuteOfDay + config.totalMinutes)
       : null;
 
-  if (useCustomDurations) {
+  if (useCustomDurations || hasManualTimes) {
     const durations = slots.map((s) => s.durationMinutes);
+    const totalSlotMinutes = durations.reduce((sum, d) => sum + d, 0);
     const minDur = Math.min(...durations);
     const maxDur = Math.max(...durations);
     const earlyCountCustom = slots.filter((s) => s.isEarlySlot).length;
-    const avgMinutes = coveredMinutes / count;
+    const avgMinutes = count > 0 ? totalSlotMinutes / count : 0;
     const rangeLabel =
       minDur === maxDur
         ? formatDuration(maxDur)
@@ -475,7 +574,9 @@ export function computeShiftSlots(
           : maxDur - STANDARD_SLOT_MINUTES;
 
     let status: StaffingStatus = "standard";
-    let statusMessage = `Đủ ${STANDARD_PEOPLE_COUNT} người • Đã điều chỉnh trong ca (${rangeLabel})`;
+    let statusMessage = hasManualTimes
+      ? `Đủ ${STANDARD_PEOPLE_COUNT} người • Đã chỉnh giờ thủ công ${manualTimeCount} ca (${rangeLabel})`
+      : `Đủ ${STANDARD_PEOPLE_COUNT} người • Đã điều chỉnh trong ca (${rangeLabel})`;
 
     if (uncoveredMinutes > 0 && uncoveredStartClock && uncoveredEndClock) {
       status = "understaffed";
@@ -487,11 +588,15 @@ export function computeShiftSlots(
     } else if (count < STANDARD_PEOPLE_COUNT) {
       status = "understaffed";
       const missing = STANDARD_PEOPLE_COUNT - count;
-      statusMessage = `Vắng ${missing} người • Giữ nguyên ca đã/đang trực • Cộng giờ ca chưa trực (${rangeLabel})`;
+      statusMessage = hasManualTimes
+        ? `Vắng ${missing} người • Đã chỉnh giờ thủ công ${manualTimeCount} ca (${rangeLabel})`
+        : `Vắng ${missing} người • Giữ nguyên ca đã/đang trực • Cộng giờ ca chưa trực (${rangeLabel})`;
     } else if (count > STANDARD_PEOPLE_COUNT) {
       status = "overstaffed";
       const extra = count - STANDARD_PEOPLE_COUNT;
-      statusMessage = `Thêm ${extra} người • Giữ nguyên ca đã/đang trực • Chia lại ca chưa trực (${rangeLabel})`;
+      statusMessage = hasManualTimes
+        ? `Thêm ${extra} người • Đã chỉnh giờ thủ công ${manualTimeCount} ca (${rangeLabel})`
+        : `Thêm ${extra} người • Giữ nguyên ca đã/đang trực • Chia lại ca chưa trực (${rangeLabel})`;
     }
 
     return {
@@ -515,7 +620,8 @@ export function computeShiftSlots(
       status,
       statusMessage,
       slots,
-      hasCustomDurations: true,
+      hasCustomDurations: useCustomDurations,
+      hasManualTimes,
       coveredMinutes,
       uncoveredMinutes,
       uncoveredStartTime: uncoveredStartClock?.time,
@@ -582,6 +688,7 @@ export function computeShiftSlots(
     statusMessage,
     slots,
     hasCustomDurations: false,
+    hasManualTimes: false,
     coveredMinutes,
     uncoveredMinutes: count === 0 ? config.totalMinutes : 0,
     updatedAt: meta?.updatedAt,
@@ -973,4 +1080,278 @@ export function isSlotCurrentlyActive(
   now: Date = new Date()
 ): boolean {
   return getSlotTimeStatus(scheduleDate, slot, now) === "active";
+}
+
+export type ManualTimeAdjustMode = "single" | "neighbors" | "redistribute_after";
+
+export interface AffectedSlotPreview {
+  index: number;
+  personName: string;
+  oldStartTime: string;
+  oldEndTime: string;
+  newStartTime: string;
+  newEndTime: string;
+  newDurationMinutes: number;
+}
+
+export interface ManualTimeEditResult {
+  valid: boolean;
+  error?: string;
+  durationMinutes: number;
+  durationLabel: string;
+  startIsNextDay: boolean;
+  endIsNextDay: boolean;
+  canAdjustNeighbors: boolean;
+  canRedistributeAfter: boolean;
+  affectedSlots: AffectedSlotPreview[];
+  nextAssignments: RawAssignment[];
+}
+
+/**
+ * Tính trước & áp dụng việc chỉnh giờ thủ công cho 1 slot trong ca:
+ * - "single": Chỉ sửa riêng khung giờ slot hiện tại (customStartTime / customEndTime), không đụng các slot khác.
+ * - "neighbors": Nối liền mốc giờ với slot trước (nếu đổi giờ bắt đầu) và/hoặc slot sau (nếu đổi giờ kết thúc).
+ * - "redistribute_after": Giữ nguyên các slot trước (nối mốc bắt đầu nếu đổi), khóa giờ mới cho slot này,
+ *   và chia đều lại phần thời gian còn lại tới cuối ca cho các slot đứng sau.
+ */
+export function computeManualTimeEdit(
+  date: string,
+  shiftType: ShiftType,
+  rawAssignments: RawAssignment[],
+  slotId: string,
+  newStartTime: string,
+  newEndTime: string,
+  adjustMode: ManualTimeAdjustMode
+): ManualTimeEditResult {
+  const sorted = [...rawAssignments].sort((a, b) => a.order - b.order);
+  const computed = computeShiftSlots(date, shiftType, sorted);
+  const slotIndex = computed.slots.findIndex((s) => s._id === slotId);
+
+  if (slotIndex === -1) {
+    return {
+      valid: false,
+      error: "Không tìm thấy ca trực cần chỉnh sửa.",
+      durationMinutes: 0,
+      durationLabel: "—",
+      startIsNextDay: false,
+      endIsNextDay: false,
+      canAdjustNeighbors: false,
+      canRedistributeAfter: false,
+      affectedSlots: [],
+      nextAssignments: sorted,
+    };
+  }
+
+  const parsed = parseCustomTimeRange(shiftType, newStartTime, newEndTime);
+  if (!parsed) {
+    return {
+      valid: false,
+      error: "Giờ kết thúc phải sau giờ bắt đầu.",
+      durationMinutes: 0,
+      durationLabel: "—",
+      startIsNextDay: false,
+      endIsNextDay: false,
+      canAdjustNeighbors: false,
+      canRedistributeAfter: false,
+      affectedSlots: [],
+      nextAssignments: sorted,
+    };
+  }
+
+  const config = SHIFT_CONFIG[shiftType];
+  const shiftStartAbs = config.startMinuteOfDay;
+  const shiftEndAbs = config.startMinuteOfDay + config.totalMinutes;
+  const currentSlots = computed.slots;
+  const currentSlot = currentSlots[slotIndex];
+  const prevSlot = slotIndex > 0 ? currentSlots[slotIndex - 1] : null;
+  const nextSlot =
+    slotIndex < currentSlots.length - 1 ? currentSlots[slotIndex + 1] : null;
+
+  const startChanged = parsed.startMinuteAbsolute !== currentSlot.startMinuteAbsolute;
+  const endChanged = parsed.endMinuteAbsolute !== currentSlot.endMinuteAbsolute;
+
+  const prevValidIfChanged =
+    !prevSlot || !startChanged || parsed.startMinuteAbsolute > prevSlot.startMinuteAbsolute;
+  const nextValidIfChanged =
+    !nextSlot || !endChanged || parsed.endMinuteAbsolute < nextSlot.endMinuteAbsolute;
+
+  const hasNeighborToAdjust =
+    Boolean(prevSlot && parsed.startMinuteAbsolute !== prevSlot.endMinuteAbsolute) ||
+    Boolean(nextSlot && parsed.endMinuteAbsolute !== nextSlot.startMinuteAbsolute);
+
+  const canAdjustNeighbors =
+    Boolean(prevSlot || nextSlot) &&
+    prevValidIfChanged &&
+    nextValidIfChanged &&
+    hasNeighborToAdjust;
+
+  const afterCount = currentSlots.length - 1 - slotIndex;
+  const remainingAfterMinutes = shiftEndAbs - parsed.endMinuteAbsolute;
+  const canRedistributeAfter =
+    afterCount > 0 &&
+    prevValidIfChanged &&
+    remainingAfterMinutes >= afterCount;
+
+  const effectiveMode: ManualTimeAdjustMode =
+    adjustMode === "neighbors" && canAdjustNeighbors
+      ? "neighbors"
+      : adjustMode === "redistribute_after" && canRedistributeAfter
+        ? "redistribute_after"
+        : "single";
+
+  if (effectiveMode === "single") {
+    const nextAssignments = sorted.map((item, idx) => {
+      if (idx !== slotIndex) return { ...item, order: idx };
+      return {
+        ...item,
+        order: idx,
+        customStartTime: parsed.startTime,
+        customEndTime: parsed.endTime,
+      };
+    });
+
+    return {
+      valid: true,
+      durationMinutes: parsed.durationMinutes,
+      durationLabel: formatDuration(parsed.durationMinutes),
+      startIsNextDay: parsed.startIsNextDay,
+      endIsNextDay: parsed.endIsNextDay,
+      canAdjustNeighbors,
+      canRedistributeAfter,
+      affectedSlots: [],
+      nextAssignments,
+    };
+  }
+
+  // Xây dựng mảng khoảng [startAbs, endAbs] mong muốn cho toàn bộ slot
+  const targetRanges = currentSlots.map((s) => ({
+    startAbs: s.startMinuteAbsolute,
+    endAbs: s.endMinuteAbsolute,
+  }));
+
+  targetRanges[slotIndex] = {
+    startAbs: parsed.startMinuteAbsolute,
+    endAbs: parsed.endMinuteAbsolute,
+  };
+
+  if (prevSlot && startChanged) {
+    targetRanges[slotIndex - 1] = {
+      startAbs: prevSlot.startMinuteAbsolute,
+      endAbs: parsed.startMinuteAbsolute,
+    };
+  }
+
+  if (effectiveMode === "neighbors") {
+    if (nextSlot && endChanged) {
+      targetRanges[slotIndex + 1] = {
+        startAbs: parsed.endMinuteAbsolute,
+        endAbs: nextSlot.endMinuteAbsolute,
+      };
+    }
+  } else if (effectiveMode === "redistribute_after") {
+    const afterDurations = distributeMinutesAcrossSlots(
+      afterCount,
+      remainingAfterMinutes
+    );
+    let cursor = parsed.endMinuteAbsolute;
+    for (let i = 0; i < afterCount; i++) {
+      const dur = afterDurations[i];
+      targetRanges[slotIndex + 1 + i] = {
+        startAbs: cursor,
+        endAbs: cursor + dur,
+      };
+      cursor += dur;
+    }
+  }
+
+  // Kiểm tra xem toàn ca có nối liền mạch từ mốc bắt đầu ca và tổng <= 720 phút hay không
+  let isContiguousFromStart =
+    targetRanges.length > 0 && targetRanges[0].startAbs === shiftStartAbs;
+  let totalDur = 0;
+  for (let i = 0; i < targetRanges.length; i++) {
+    const r = targetRanges[i];
+    const dur = r.endAbs - r.startAbs;
+    if (dur <= 0) {
+      isContiguousFromStart = false;
+      break;
+    }
+    totalDur += dur;
+    if (i > 0 && r.startAbs !== targetRanges[i - 1].endAbs) {
+      isContiguousFromStart = false;
+      break;
+    }
+  }
+  if (totalDur > config.totalMinutes) {
+    isContiguousFromStart = false;
+  }
+
+  const nextAssignments: RawAssignment[] = sorted.map((item, idx) => {
+    const r = targetRanges[idx];
+    const dur = r.endAbs - r.startAbs;
+    const nextItem: RawAssignment = { ...item, order: idx };
+
+    if (isContiguousFromStart) {
+      delete nextItem.customStartTime;
+      delete nextItem.customEndTime;
+      nextItem.durationMinutes = dur;
+    } else {
+      const oldSlot = currentSlots[idx];
+      const changed =
+        idx === slotIndex ||
+        r.startAbs !== oldSlot.startMinuteAbsolute ||
+        r.endAbs !== oldSlot.endMinuteAbsolute;
+      if (changed) {
+        nextItem.customStartTime = formatClock(r.startAbs).time;
+        nextItem.customEndTime = formatClock(r.endAbs).time;
+      }
+    }
+    return nextItem;
+  });
+
+  // Nếu liền mạch và khớp đúng kế hoạch chia chuẩn -> bỏ durationMinutes tùy chỉnh để về chế độ chuẩn sạch
+  if (isContiguousFromStart) {
+    const finalDurs = targetRanges.map((r) => r.endAbs - r.startAbs);
+    const standardDurs = distributeMinutesAcrossSlots(
+      sorted.length,
+      config.totalMinutes
+    );
+    if (arraysEqual(finalDurs, standardDurs)) {
+      nextAssignments.forEach((item) => {
+        delete item.durationMinutes;
+      });
+    }
+  }
+
+  const affectedSlots: AffectedSlotPreview[] = [];
+  for (let i = 0; i < currentSlots.length; i++) {
+    if (i === slotIndex) continue;
+    const oldSlot = currentSlots[i];
+    const r = targetRanges[i];
+    if (
+      r.startAbs !== oldSlot.startMinuteAbsolute ||
+      r.endAbs !== oldSlot.endMinuteAbsolute
+    ) {
+      affectedSlots.push({
+        index: i,
+        personName: oldSlot.personName,
+        oldStartTime: oldSlot.startTime,
+        oldEndTime: oldSlot.endTime,
+        newStartTime: formatClock(r.startAbs).time,
+        newEndTime: formatClock(r.endAbs).time,
+        newDurationMinutes: r.endAbs - r.startAbs,
+      });
+    }
+  }
+
+  return {
+    valid: true,
+    durationMinutes: parsed.durationMinutes,
+    durationLabel: formatDuration(parsed.durationMinutes),
+    startIsNextDay: parsed.startIsNextDay,
+    endIsNextDay: parsed.endIsNextDay,
+    canAdjustNeighbors,
+    canRedistributeAfter,
+    affectedSlots,
+    nextAssignments,
+  };
 }

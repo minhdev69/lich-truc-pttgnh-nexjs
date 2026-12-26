@@ -31,7 +31,9 @@ import {
   addDaysToDateString,
   computeDurationsAfterAddition,
   computeDurationsAfterDeletion,
+  computeManualTimeEdit,
   computeShiftSlots,
+  formatClockVietnamese,
   formatDateDDMMYYYY,
   getMondayOfWeek,
   getVietnamDateString,
@@ -114,12 +116,19 @@ function toRawAssignmentsFromShift(shift: ComputedShiftSummary): RawAssignment[]
     ...(shift.hasCustomDurations
       ? { durationMinutes: slot.durationMinutes }
       : {}),
+    ...(slot.isManualTime && slot.customStartTime && slot.customEndTime
+      ? {
+          customStartTime: slot.customStartTime,
+          customEndTime: slot.customEndTime,
+        }
+      : {}),
   }));
 }
 
 function applyDurationsToAssignments(
   items: RawAssignment[],
-  durations: number[] | null
+  durations: number[] | null,
+  clearCustomTimes = true
 ): RawAssignment[] {
   return items.map((item, idx) => {
     const next: RawAssignment = {
@@ -131,6 +140,10 @@ function applyDurationsToAssignments(
       next.durationMinutes = dur;
     } else {
       delete next.durationMinutes;
+    }
+    if (clearCustomTimes) {
+      delete next.customStartTime;
+      delete next.customEndTime;
     }
     return next;
   });
@@ -152,6 +165,16 @@ function moveAssignmentInList(
   const prevDurationsByPosition = hasCustomDurations
     ? list.map((s) => s.durationMinutes)
     : null;
+  const hasCustomTimes = list.some(
+    (s) => Boolean(s.customStartTime && s.customEndTime)
+  );
+  const prevCustomTimesByPosition = hasCustomTimes
+    ? list.map((s) =>
+        s.customStartTime && s.customEndTime
+          ? { start: s.customStartTime, end: s.customEndTime }
+          : null
+      )
+    : null;
 
   const next = list.map((s) => ({ ...s }));
   const [moved] = next.splice(index, 1);
@@ -165,6 +188,16 @@ function moveAssignmentInList(
         updated.durationMinutes = dur;
       } else {
         delete updated.durationMinutes;
+      }
+    }
+    if (prevCustomTimesByPosition) {
+      const custom = prevCustomTimesByPosition[idx];
+      if (custom) {
+        updated.customStartTime = custom.start;
+        updated.customEndTime = custom.end;
+      } else {
+        delete updated.customStartTime;
+        delete updated.customEndTime;
       }
     }
     return updated;
@@ -535,6 +568,12 @@ export function DutyApp({
             ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
               ? { durationMinutes: s.durationMinutes }
               : {}),
+            ...(s.customStartTime && s.customEndTime
+              ? {
+                  customStartTime: s.customStartTime,
+                  customEndTime: s.customEndTime,
+                }
+              : {}),
           })),
           nightSlots: draftState.current.night.map((s) => ({
             id: s._id,
@@ -545,6 +584,12 @@ export function DutyApp({
             avatar: s.avatar || "",
             ...(typeof s.durationMinutes === "number" && s.durationMinutes > 0
               ? { durationMinutes: s.durationMinutes }
+              : {}),
+            ...(s.customStartTime && s.customEndTime
+              ? {
+                  customStartTime: s.customStartTime,
+                  customEndTime: s.customEndTime,
+                }
               : {}),
           })),
           newStaff: draftState.current.pendingNewStaff,
@@ -646,7 +691,7 @@ export function DutyApp({
       );
     } else if (editingSlot) {
       applyDraftMutation((prev) => {
-        const updatedList = prev[shiftType].map((item) =>
+        let updatedList = prev[shiftType].map((item) =>
           item._id === editingSlot._id
             ? {
                 ...item,
@@ -658,13 +703,45 @@ export function DutyApp({
               }
             : item
         );
+
+        if (payload.manualTime) {
+          if (payload.manualTime.resetToAuto) {
+            updatedList = updatedList.map((item) => {
+              if (item._id !== editingSlot._id) return item;
+              const next = { ...item };
+              delete next.customStartTime;
+              delete next.customEndTime;
+              return next;
+            });
+          } else {
+            const edited = computeManualTimeEdit(
+              selectedDate,
+              shiftType,
+              updatedList,
+              editingSlot._id,
+              payload.manualTime.startTime,
+              payload.manualTime.endTime,
+              payload.manualTime.adjustMode
+            );
+            if (edited.valid) {
+              updatedList = edited.nextAssignments;
+            }
+          }
+        }
+
         return {
           ...prev,
           [shiftType]: updatedList,
         };
       });
+
+      const timeNote = payload.manualTime
+        ? payload.manualTime.resetToAuto
+          ? " (đã đặt lại giờ tự động)"
+          : ` (${formatClockVietnamese(payload.manualTime.startTime)} – ${formatClockVietnamese(payload.manualTime.endTime)})`
+        : "";
       notify(
-        `Đã sửa tạm thông tin cho ${payload.personName}. Nhấn 'Lưu thay đổi' để lưu chính thức.`,
+        `Đã sửa tạm cho ${payload.personName}${timeNote}. Nhấn 'Lưu thay đổi' để lưu chính thức.`,
         "success"
       );
     }
@@ -873,6 +950,35 @@ export function DutyApp({
     );
   };
 
+  const handleResetShiftTimes = async (shiftType?: ShiftType) => {
+    const stripTimes = (list: RawAssignment[]): RawAssignment[] =>
+      list.map((item, idx) => {
+        const copy: RawAssignment = { ...item, order: idx };
+        delete copy.durationMinutes;
+        delete copy.customStartTime;
+        delete copy.customEndTime;
+        return copy;
+      });
+
+    applyDraftMutation((prev) => ({
+      ...prev,
+      day: !shiftType || shiftType === "day" ? stripTimes(prev.day) : prev.day,
+      night:
+        !shiftType || shiftType === "night" ? stripTimes(prev.night) : prev.night,
+    }));
+
+    const label =
+      shiftType === "day"
+        ? "Ca Sáng"
+        : shiftType === "night"
+          ? "Ca Đêm"
+          : "cả 2 ca";
+    notify(
+      `Đã đặt lại giờ chia tự động cho ${label}. Nhấn 'Lưu thay đổi' để xác nhận.`,
+      "success"
+    );
+  };
+
   const handleClearWeek = async (weekStartDate: string) => {
     const weekEndDate = addDaysToDateString(weekStartDate, 6);
     const ok = window.confirm(
@@ -918,6 +1024,16 @@ export function DutyApp({
     assignmentModal?.shiftType === "day"
       ? displayedSchedule?.day.slots ?? []
       : displayedSchedule?.night.slots ?? [];
+
+  const currentShiftRawAssignments = useMemo<RawAssignment[]>(() => {
+    if (!assignmentModal || !displayedSchedule) return [];
+    if (draftState && draftState.date === selectedDate) {
+      return draftState.current[assignmentModal.shiftType];
+    }
+    return toRawAssignmentsFromShift(
+      displayedSchedule[assignmentModal.shiftType]
+    );
+  }, [assignmentModal, displayedSchedule, draftState, selectedDate]);
 
   const exportDocxHref = `/api/schedules/export-docx?startDate=${selectedWeekMonday}&days=7`;
 
@@ -1521,6 +1637,7 @@ export function DutyApp({
                   onMoveRowBoth={handleMoveRowBoth}
                   onQuickFill={handleQuickFill}
                   onCopyYesterday={handleCopyYesterday}
+                  onResetShiftTimes={handleResetShiftTimes}
                 />
               ) : (
                 <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -1554,6 +1671,7 @@ export function DutyApp({
                       onQuickFill={() => handleQuickFill("day")}
                       onCopyYesterday={() => handleCopyYesterday("day")}
                       onClearShift={() => handleClearShift("day")}
+                      onResetShiftTimes={() => handleResetShiftTimes("day")}
                     />
                   )}
 
@@ -1587,6 +1705,7 @@ export function DutyApp({
                       onQuickFill={() => handleQuickFill("night")}
                       onCopyYesterday={() => handleCopyYesterday("night")}
                       onClearShift={() => handleClearShift("night")}
+                      onResetShiftTimes={() => handleResetShiftTimes("night")}
                     />
                   )}
                 </div>
@@ -1723,6 +1842,7 @@ export function DutyApp({
           shiftType={assignmentModal.shiftType}
           currentPeopleCount={currentShiftPeopleCount}
           currentSlots={currentShiftSlots}
+          currentRawAssignments={currentShiftRawAssignments}
           staffList={staffList}
           editingSlot={assignmentModal.editingSlot}
           onClose={() => setAssignmentModal(null)}

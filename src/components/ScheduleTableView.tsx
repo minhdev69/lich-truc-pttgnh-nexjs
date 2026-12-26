@@ -16,6 +16,7 @@ import {
   TrendingDown,
   AlertTriangle,
   Clock,
+  RotateCcw,
 } from "lucide-react";
 import {
   formatClockVietnamese,
@@ -50,6 +51,7 @@ interface ScheduleTableViewProps {
   ) => Promise<void>;
   onQuickFill: (shiftType: ShiftType) => Promise<void>;
   onCopyYesterday: (shiftType?: ShiftType) => Promise<void>;
+  onResetShiftTimes?: (shiftType?: ShiftType) => Promise<void>;
 }
 
 function getInitials(name: string): string {
@@ -101,6 +103,7 @@ export function ScheduleTableView({
   onMoveRowBoth,
   onQuickFill,
   onCopyYesterday,
+  onResetShiftTimes,
 }: ScheduleTableViewProps) {
   const [busyRow, setBusyRow] = useState<number | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -246,6 +249,23 @@ export function ScheduleTableView({
             <Copy className="h-3.5 w-3.5 text-blue-500" />
             Chép hôm qua (cả 2 ca)
           </button>
+
+          {onResetShiftTimes &&
+            (day.hasCustomDurations ||
+              day.hasManualTimes ||
+              night.hasCustomDurations ||
+              night.hasManualTimes) && (
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => runAction(() => onResetShiftTimes())}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-100 disabled:opacity-60"
+                title="Đặt lại toàn bộ khung giờ về chế độ tự động chia chuẩn"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Đặt lại giờ tự động
+              </button>
+            )}
         </div>
       )}
 
@@ -551,26 +571,36 @@ export function ScheduleTableView({
                               <button
                                 type="button"
                                 onClick={() => onEditClick("day", daySlot)}
-                                title="Sửa riêng Ca Sáng"
+                                title="Chỉnh sửa Ca Sáng (tên, giờ trực bằng tay...)"
                                 className="rounded-md p-1 text-slate-400 transition hover:bg-amber-100 hover:text-amber-700"
                               >
                                 <Pencil className="h-3 w-3" />
                               </button>
                             )}
                           </div>
-                          <span
-                            className={`rounded-full px-2 py-0.5 tabular-nums text-[10px] font-bold ${
-                              daySlot.isEarlySlot
-                                ? "bg-amber-100 text-amber-800"
-                                : daySlot.deltaFromStandard > 0
-                                  ? "bg-orange-100 text-orange-800"
-                                  : daySlot.deltaFromStandard < 0
-                                    ? "bg-cyan-100 text-cyan-800"
-                                    : "bg-emerald-100 text-emerald-700"
-                            }`}
-                          >
-                            {daySlot.durationLabel}
-                          </span>
+                          <div className="flex flex-wrap items-center justify-center gap-1">
+                            <span
+                              className={`rounded-full px-2 py-0.5 tabular-nums text-[10px] font-bold ${
+                                daySlot.isEarlySlot
+                                  ? "bg-amber-100 text-amber-800"
+                                  : daySlot.deltaFromStandard > 0
+                                    ? "bg-orange-100 text-orange-800"
+                                    : daySlot.deltaFromStandard < 0
+                                      ? "bg-cyan-100 text-cyan-800"
+                                      : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {daySlot.durationLabel}
+                            </span>
+                            {daySlot.isManualTime && (
+                              <span
+                                title="Giờ trực đã được chỉnh thủ công"
+                                className="rounded-full bg-blue-100 px-1.5 py-0.5 text-[9px] font-bold text-blue-700"
+                              >
+                                Thủ công
+                              </span>
+                            )}
+                          </div>
                         </div>
                       ) : (
                         <span className="text-xs text-slate-400">—</span>
@@ -599,26 +629,36 @@ export function ScheduleTableView({
                               <button
                                 type="button"
                                 onClick={() => onEditClick("night", nightSlot)}
-                                title="Sửa riêng Ca Đêm"
+                                title="Chỉnh sửa Ca Đêm (tên, giờ trực bằng tay...)"
                                 className="rounded-md p-1 text-slate-400 transition hover:bg-indigo-100 hover:text-indigo-700"
                               >
                                 <Pencil className="h-3 w-3" />
                               </button>
                             )}
                           </div>
-                          <span
-                            className={`rounded-full px-2 py-0.5 tabular-nums text-[10px] font-bold ${
-                              nightSlot.isEarlySlot
-                                ? "bg-indigo-100 text-indigo-800"
-                                : nightSlot.deltaFromStandard > 0
-                                  ? "bg-orange-100 text-orange-800"
-                                  : nightSlot.deltaFromStandard < 0
-                                    ? "bg-cyan-100 text-cyan-800"
-                                    : "bg-emerald-100 text-emerald-700"
-                            }`}
-                          >
-                            {nightSlot.durationLabel}
-                          </span>
+                          <div className="flex flex-wrap items-center justify-center gap-1">
+                            <span
+                              className={`rounded-full px-2 py-0.5 tabular-nums text-[10px] font-bold ${
+                                nightSlot.isEarlySlot
+                                  ? "bg-indigo-100 text-indigo-800"
+                                  : nightSlot.deltaFromStandard > 0
+                                    ? "bg-orange-100 text-orange-800"
+                                    : nightSlot.deltaFromStandard < 0
+                                      ? "bg-cyan-100 text-cyan-800"
+                                      : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {nightSlot.durationLabel}
+                            </span>
+                            {nightSlot.isManualTime && (
+                              <span
+                                title="Giờ trực đã được chỉnh thủ công"
+                                className="rounded-full bg-blue-100 px-1.5 py-0.5 text-[9px] font-bold text-blue-700"
+                              >
+                                Thủ công
+                              </span>
+                            )}
+                          </div>
                         </div>
                       ) : (
                         <span className="text-xs text-slate-400">—</span>

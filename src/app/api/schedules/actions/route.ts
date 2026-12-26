@@ -6,6 +6,7 @@ import {
   formatDateDDMMYYYY,
   getMondayOfWeek,
   isValidDateString,
+  parseCustomTimeRange,
   SHIFT_TOTAL_MINUTES,
   type ShiftType,
 } from "@/lib/shift-calculator";
@@ -47,7 +48,10 @@ export async function POST(request: Request) {
 
       const staffMeta = doc.staffMeta ?? {};
 
-      const sanitizeSlots = (rawList: unknown[]): SlotItemStored[] => {
+      const sanitizeSlots = (
+        rawList: unknown[],
+        shiftType: ShiftType
+      ): SlotItemStored[] => {
         const cleaned = rawList
           .map((item) => {
             const obj = (item ?? {}) as Record<string, unknown>;
@@ -67,6 +71,11 @@ export async function POST(request: Request) {
               obj.durationMinutes > 0
                 ? Math.round(obj.durationMinutes)
                 : undefined;
+            const parsedCustomRange = parseCustomTimeRange(
+              shiftType,
+              typeof obj.customStartTime === "string" ? obj.customStartTime : null,
+              typeof obj.customEndTime === "string" ? obj.customEndTime : null
+            );
 
             return {
               id,
@@ -76,6 +85,12 @@ export async function POST(request: Request) {
               note,
               avatar,
               ...(rawDur ? { durationMinutes: rawDur } : {}),
+              ...(parsedCustomRange
+                ? {
+                    customStartTime: parsedCustomRange.startTime,
+                    customEndTime: parsedCustomRange.endTime,
+                  }
+                : {}),
             } as SlotItemStored;
           })
           .filter((x): x is SlotItemStored => x !== null);
@@ -98,8 +113,8 @@ export async function POST(request: Request) {
       };
 
       const entry = ensureMaterializedDayEntry(doc, date);
-      entry.daySlots = sanitizeSlots(body.daySlots);
-      entry.nightSlots = sanitizeSlots(body.nightSlots);
+      entry.daySlots = sanitizeSlots(body.daySlots, "day");
+      entry.nightSlots = sanitizeSlots(body.nightSlots, "night");
 
       // Lưu các nhân sự mới (nếu người dùng tick "Lưu vào danh bạ nhân sự")
       const newStaffInput = Array.isArray(body.newStaff) ? body.newStaff : [];
